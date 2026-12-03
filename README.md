@@ -7,7 +7,7 @@
 **Files:** `main.cpp`, `config.txt`
 
 ### Track 2: Process Representation, Symbol Table & Instructions
-**Assignee:** []  
+**Assignee:** [siul6]  
 **Files:** `process.h`, `process.cpp`
 
 ### Track 3: Demand Paging Memory Manager & Backing Store

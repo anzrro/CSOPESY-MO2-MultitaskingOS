@@ -21,8 +21,8 @@
 ## How to Run
 1. Build the executable on Windows (requires MinGW/MSYS2 `g++` in PATH):
    ```bat
-   build.bat```
-2. Launch the emulator:
+   build.bat
+2. Launch the emulator:  
     csopesy.exe  
     - Type initialize first to load config.txt before running any other commands.
 

@@ -1,0 +1,228 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+enum class SchedulerType {
+    FCFS,
+    RR
+};
+
+struct Config {
+    static constexpr uint32_t MIN_CPU_COUNT = 1;
+    static constexpr uint32_t MAX_CPU_COUNT = 128;
+    static constexpr size_t MIN_MEMORY_BYTES = 64;    // 2^6
+    static constexpr size_t MAX_MEMORY_BYTES = 65536; // 2^16
+
+    // MO1 Parameters
+    uint32_t numCpu = 4;
+    SchedulerType scheduler = SchedulerType::RR;
+    uint32_t quantumCycles = 5;
+    uint32_t batchProcessFreq = 1;
+    uint32_t minIns = 1000;
+    uint32_t maxIns = 2000;
+    uint32_t delaysPerExec = 0;
+
+    // MO2 Parameters (all memory values in [2^6, 2^16] and power of 2)
+    size_t maxOverallMem = 16384;
+    size_t memPerFrame = 256;
+    size_t minMemPerProc = 1024;
+    size_t maxMemPerProc = 4096;
+
+    size_t getTotalFrames() const;
+    static bool isPowerOfTwo(size_t value);
+    static bool isValidMemorySize(size_t value);
+};
+
+enum class InstructionType {
+    PRINT,
+    DECLARE,
+    ADD,
+    SUBTRACT,
+    SLEEP,
+    FOR,
+    READ,
+    WRITE
+};
+
+struct Instruction {
+    static constexpr size_t MIN_CUSTOM_INSTRUCTIONS = 1;
+    static constexpr size_t MAX_CUSTOM_INSTRUCTIONS = 50; // Strictly 1 to 50 inclusive (not 150)
+
+    InstructionType type = InstructionType::PRINT;
+    std::string varName;
+    std::string arg1;
+    std::string arg2;
+    uint16_t literalValue = 0;
+    bool isArg1Literal = false;
+    bool isArg2Literal = false;
+    uint32_t memoryAddress = 0;
+    std::string message;
+    uint32_t repeatCount = 0;
+    std::vector<Instruction> nestedInstructions;
+    std::string rawText;
+
+    // TODO: Parse semicolon-separated user-defined instructions from "screen -c".
+    // Must enforce strictly 1 to 50 instructions (inclusive); return false with "invalid command" otherwise.
+    static bool parseCustomInstructions(const std::string& rawBlock,
+                                        std::vector<Instruction>& outInstructions,
+                                        std::string& errorMessage);
+
+    // TODO: Parse a single instruction statement:
+    // - PRINT(...)
+    // - DECLARE <var> <uint16>
+    // - ADD <dest> <op1> <op2>
+    // - SUBTRACT <dest> <op1> <op2>
+    // - SLEEP <ticks>
+    // - FOR([<nested>], <repeats>)
+    // - READ <var> <hex_address>
+    // - WRITE <hex_address> <value_or_var>
+    static bool parseSingleInstruction(const std::string& statement,
+                                       Instruction& outInstruction,
+                                       std::string& errorMessage);
+
+    // TODO: Parse hexadecimal memory address string (e.g. "0x500", "0x1000") into uint32_t.
+    static bool parseHexAddress(const std::string& hexStr, uint32_t& outAddress);
+
+    // TODO: Clamp signed 64-bit arithmetic result into [0, UINT16_MAX].
+    static uint16_t clampUint16(int64_t value);
+
+    // TODO: Format instruction back into a human-readable string for debugging/logs.
+    std::string toString() const;
+};
+
+class InstructionGenerator {
+public:
+    // TODO: Generate a randomized sequence of `count` instructions for a process with
+    // `processMemorySizeBytes` allocated virtual memory:
+    // - Include MO1 instructions (PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR up to 3 nesting levels)
+    // - Include MO2 memory access instructions (READ, WRITE) targeting hex addresses within
+    //   [0, processMemorySizeBytes).
+    std::vector<Instruction> generateRandomInstructions(size_t count,
+                                                        size_t processMemorySizeBytes) const;
+
+    // TODO: Roll a random instruction count uniformly in [config.minIns, config.maxIns].
+    size_t rollInstructionCount(const Config& config) const;
+
+    // TODO: Roll a valid power-of-2 memory size in [config.minMemPerProc, config.maxMemPerProc].
+    size_t rollProcessMemorySize(const Config& config) const;
+};
+
+enum class ProcessState {
+    READY,
+    RUNNING,
+    SLEEPING,
+    FINISHED,
+    MEMORY_VIOLATION
+};
+
+struct MemoryViolationInfo {
+    bool occurred = false;
+    uint32_t faultingAddress = 0;
+    std::string timestamp;
+};
+
+struct ProcessLogEntry {
+    std::string timestamp;
+    int coreId = -1;
+    std::string message;
+};
+
+class Process {
+public:
+    static constexpr size_t SYMBOL_TABLE_SIZE_BYTES = 64;
+    static constexpr size_t MAX_VARIABLES = 32;
+    static constexpr size_t VARIABLE_SIZE_BYTES = 2; // uint16_t = 2 bytes
+    static constexpr uint32_t SYMBOL_TABLE_BASE_ADDRESS = 0x0000;
+
+    Process(int pid,
+            std::string name,
+            size_t memorySizeBytes,
+            size_t pageSizeBytes,
+            std::vector<Instruction> instructions);
+
+    // Identity & metadata
+    int getPid() const;
+    const std::string& getName() const;
+    const std::string& getCreationTimestamp() const;
+
+    // Lifecycle state & core assignment
+    ProcessState getState() const;
+    void setState(ProcessState state);
+    int getAssignedCoreId() const;
+    void setAssignedCoreId(int coreId);
+
+    // Memory geometry
+    size_t getMemorySizeBytes() const;
+    size_t getPageSizeBytes() const;
+    size_t getNumPages() const;
+
+    // Instruction execution progress
+    size_t getCurrentInstructionIndex() const;
+    size_t getTotalInstructions() const;
+    bool hasNextInstruction() const;
+    const Instruction& peekCurrentInstruction() const;
+    void advanceInstruction();
+    bool isFinished() const;
+
+    // Sleep / Round-Robin quantum / busy-wait delay counters
+    uint32_t getSleepTicksRemaining() const;
+    void setSleepTicksRemaining(uint32_t ticks);
+    void decrementSleepTick();
+
+    uint32_t getQuantumTicksUsed() const;
+    void incrementQuantumTicksUsed();
+    void resetQuantumTicksUsed();
+
+    uint32_t getDelayTicksRemaining() const;
+    void setDelayTicksRemaining(uint32_t ticks);
+    void decrementDelayTick();
+
+    // Symbol table (64-byte segment, max 32 uint16_t variables)
+    // TODO: Ignore new variable declarations once MAX_VARIABLES (32) is reached.
+    bool declareVariable(const std::string& varName, uint16_t value);
+    bool setVariable(const std::string& varName, uint16_t value);
+    bool getVariable(const std::string& varName, uint16_t& outValue) const;
+    bool hasVariable(const std::string& varName) const;
+    size_t getVariableCount() const;
+    size_t getSymbolTableBytesUsed() const;
+
+    // Memory bounds & access violation tracking (MO2 screen -r reporting)
+    // TODO: Verify [address, address + accessBytes) lies within [0, memorySizeBytes).
+    bool isValidMemoryAddress(uint32_t address, size_t accessBytes = VARIABLE_SIZE_BYTES) const;
+    void markMemoryViolation(uint32_t faultingAddress, const std::string& timestamp);
+    MemoryViolationInfo getMemoryViolationInfo() const;
+
+    // Execution output logs (for PRINT instructions and process-smi)
+    void appendLog(const std::string& timestamp, int coreId, const std::string& message);
+    std::vector<ProcessLogEntry> getLogs() const;
+
+private:
+    int pid_ = -1;
+    std::string name_;
+    std::string creationTimestamp_;
+    ProcessState state_ = ProcessState::READY;
+    int assignedCoreId_ = -1;
+
+    size_t memorySizeBytes_ = 0;
+    size_t pageSizeBytes_ = 0;
+    size_t numPages_ = 0;
+
+    std::vector<Instruction> instructions_;
+    size_t currentInstructionIndex_ = 0;
+
+    uint32_t sleepTicksRemaining_ = 0;
+    uint32_t quantumTicksUsed_ = 0;
+    uint32_t delayTicksRemaining_ = 0;
+
+    // 64-byte symbol table segment storing up to 32 uint16_t variables
+    std::unordered_map<std::string, uint16_t> symbolTable_;
+    MemoryViolationInfo violationInfo_;
+    std::vector<ProcessLogEntry> logs_;
+
+    mutable std::mutex mutex_;
+};

@@ -1,0 +1,14 @@
+# Compiled binaries & object files
+*.exe
+*.o
+*.out
+csopesy
+
+# Runtime emulator outputs
+csopesy-backing-store.txt
+csopesy-log.txt
+
+# Editor & OS files
+.vscode/
+.DS_Store
+Thumbs.db

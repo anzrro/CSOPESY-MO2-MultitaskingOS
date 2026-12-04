@@ -187,6 +187,8 @@ public:
     bool declareVariable(const std::string& varName, uint16_t value);
     bool setVariable(const std::string& varName, uint16_t value);
     bool getVariable(const std::string& varName, uint16_t& outValue) const;
+    // create an arithmetic operand with value 0 on first use
+    bool getOrDeclareVariable(const std::string& varName, uint16_t& outValue);
     bool hasVariable(const std::string& varName) const;
     size_t getVariableCount() const;
     size_t getSymbolTableBytesUsed() const;
@@ -214,6 +216,14 @@ private:
 
     std::vector<Instruction> instructions_;
     size_t currentInstructionIndex_ = 0;
+
+    struct CursorFrame {
+        const std::vector<Instruction>* body;
+        size_t index;
+        uint32_t remaining;
+    };
+    std::vector<CursorFrame> cursor_;
+    void seekNext();
 
     uint32_t sleepTicksRemaining_ = 0;
     uint32_t quantumTicksUsed_ = 0;

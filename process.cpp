@@ -1,7 +1,305 @@
 #include "process.h"
 
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <ctime>
+#include <iomanip>
 #include <limits>
+#include <random>
+#include <sstream>
 #include <utility>
+
+namespace {
+class Parser {
+    const std::string& text;
+    size_t position = 0;
+    size_t count = 0;
+
+    // move past spaces between instruction arguments
+    void skipSpaces() {
+        while (position < text.size() && std::isspace(static_cast<unsigned char>(text[position]))) {
+            ++position;
+        }
+    }
+    bool consume(char ch) {
+        skipSpaces();
+        if (position == text.size() || text[position] != ch) {
+            return false;
+        }
+        ++position;
+        return true;
+    }
+    std::string readWord() {
+        skipSpaces();
+        size_t start = position;
+        while (position < text.size() &&
+               (std::isalnum(static_cast<unsigned char>(text[position])) || text[position] == '_')) {
+            ++position;
+        }
+        return text.substr(start, position - start);
+    }
+    static bool isVariableName(const std::string& s) {
+        return !s.empty() && (s[0] == '_' || std::isalpha(static_cast<unsigned char>(s[0])));
+    }
+    static bool parseNumber(const std::string& s, uint32_t& value) {
+        auto parseResult = std::from_chars(s.data(), s.data() + s.size(), value);
+        return parseResult.ec == std::errc{} && parseResult.ptr == s.data() + s.size();
+    }
+    bool readOperand(std::string& arg, bool& literal) {
+        arg = readWord();
+        uint32_t value;
+        literal = parseNumber(arg, value) && value <= UINT16_MAX;
+        return literal || isVariableName(arg);
+    }
+    bool readInstruction(Instruction& instruction, unsigned depth) {
+        skipSpaces();
+        size_t start = position;
+        if (++count > Instruction::MAX_CUSTOM_INSTRUCTIONS) {
+            return false;
+        }
+        auto command = readWord();
+        // keep quoted messages together even when they contain a semicolon
+        if (command == "PRINT") {
+            instruction.type = InstructionType::PRINT;
+            if (!consume('(')) {
+                return false;
+            }
+            if (consume('"')) {
+                while (position < text.size() && text[position] != '"') {
+                    if (text[position] == '\\' && ++position == text.size()) {
+                        return false;
+                    }
+                    instruction.message += text[position++];
+                }
+                if (!consume('"')) {
+                    return false;
+                }
+                if (consume('+') && !readOperand(instruction.arg1, instruction.isArg1Literal)) {
+                    return false;
+                }
+            } else if (!readOperand(instruction.arg1, instruction.isArg1Literal)) {
+                return false;
+            }
+            if (!consume(')')) {
+                return false;
+            }
+        } else if (command == "FOR") {
+            instruction.type = InstructionType::FOR;
+            if (depth >= 3 || !consume('(') || !consume('[')) {
+                return false;
+            }
+            // read the loop body before its repeat count
+            do {
+                Instruction child;
+                if (!readInstruction(child, depth + 1)) {
+                    return false;
+                }
+                instruction.nestedInstructions.push_back(std::move(child));
+            } while (consume(';') || consume(','));
+            if (!consume(']') || !consume(',') || !parseNumber(readWord(), instruction.repeatCount) ||
+                !consume(')')) {
+                return false;
+            }
+        } else {
+            bool hasParentheses = consume('(');
+            auto separator = [&] { return !hasParentheses || consume(','); };
+            if (command == "WRITE") {
+                instruction.type = InstructionType::WRITE;
+                if (!Instruction::parseHexAddress(readWord(), instruction.memoryAddress) ||
+                    !separator() || !readOperand(instruction.arg1, instruction.isArg1Literal)) {
+                    return false;
+                }
+            } else if (command == "SLEEP") {
+                instruction.type = InstructionType::SLEEP;
+                if (!readOperand(instruction.arg1, instruction.isArg1Literal) ||
+                    !instruction.isArg1Literal || std::stoul(instruction.arg1) > UINT8_MAX) {
+                    return false;
+                }
+            } else {
+                instruction.varName = readWord();
+                if (!isVariableName(instruction.varName) || !separator()) {
+                    return false;
+                }
+                if (command == "READ") {
+                    instruction.type = InstructionType::READ;
+                    if (!Instruction::parseHexAddress(readWord(), instruction.memoryAddress)) {
+                        return false;
+                    }
+                } else {
+                    if (!readOperand(instruction.arg1, instruction.isArg1Literal)) {
+                        return false;
+                    }
+                    if (command == "DECLARE") {
+                        instruction.type = InstructionType::DECLARE;
+                        if (!instruction.isArg1Literal) {
+                            return false;
+                        }
+                    } else {
+                        if (command != "ADD" && command != "SUBTRACT") {
+                            return false;
+                        }
+                        instruction.type =
+                            command == "ADD" ? InstructionType::ADD : InstructionType::SUBTRACT;
+                        if (!separator() || !readOperand(instruction.arg2, instruction.isArg2Literal)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (hasParentheses && !consume(')')) {
+                return false;
+            }
+        }
+        if (instruction.isArg1Literal) {
+            instruction.literalValue = static_cast<uint16_t>(std::stoul(instruction.arg1));
+        }
+        instruction.rawText = text.substr(start, position - start);
+        return true;
+    }
+
+  public:
+    explicit Parser(const std::string& input) : text(input) {}
+    bool parse(std::vector<Instruction>& out, bool singleInstruction) {
+        do {
+            Instruction instruction;
+            if (!readInstruction(instruction, 0)) {
+                return false;
+            }
+            out.push_back(std::move(instruction));
+            skipSpaces();
+            if (position == text.size()) {
+                return true;
+            }
+            if (singleInstruction || !consume(';')) {
+                return false;
+            }
+            skipSpaces();
+        } while (position < text.size());
+        return true;
+    }
+};
+
+size_t roll(size_t low, size_t high) {
+    static thread_local std::mt19937 engine(std::random_device{}());
+    return std::uniform_int_distribution<size_t>(low, high)(engine);
+}
+
+Instruction generate(size_t bytes, unsigned depth) {
+    std::ostringstream line;
+    // stop generating nested loops after the third level
+    size_t instructionType = roll(0, depth < 3 ? 7 : 6);
+    size_t value = roll(0, 30);
+    switch (instructionType) {
+        case 0:
+            line << "PRINT(\"Value: \" + x)";
+            break;
+        case 1:
+            line << "DECLARE x " << value;
+            break;
+        case 2:
+            line << "ADD x x " << value;
+            break;
+        case 3:
+            line << "SUBTRACT x x " << value;
+            break;
+        case 4:
+            line << "SLEEP " << roll(1, 5);
+            break;
+        case 5:
+            line << "READ x 0x" << std::hex << roll(0, bytes - 2);
+            break;
+        case 6:
+            line << "WRITE 0x" << std::hex << roll(0, bytes - 2) << " x";
+            break;
+        default:
+            line << "FOR([" << generate(bytes, depth + 1).rawText << "], " << roll(1, 3) << ')';
+    }
+    Instruction instruction;
+    std::string error;
+    Instruction::parseSingleInstruction(line.str(), instruction, error);
+    return instruction;
+}
+} // namespace
+
+bool Instruction::parseCustomInstructions(const std::string& text, std::vector<Instruction>& out,
+                                          std::string& error) {
+    // TODO: Split rawBlock by ';', ignore empty trailing whitespace, validate count in
+    // [MIN_CUSTOM_INSTRUCTIONS, MAX_CUSTOM_INSTRUCTIONS] (1..50), and parse each statement.
+    out.clear();
+    if (!Parser(text).parse(out, false)) {
+        out.clear();
+        error = "invalid command";
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool Instruction::parseSingleInstruction(const std::string& text, Instruction& out, std::string& error) {
+    // TODO: Parse PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR, READ, and WRITE syntax.
+    std::vector<Instruction> parsed;
+    if (!Parser(text).parse(parsed, true)) {
+        out = {};
+        error = "invalid command";
+        return false;
+    }
+    out = std::move(parsed.front());
+    error.clear();
+    return true;
+}
+
+bool Instruction::parseHexAddress(const std::string& s, uint32_t& address) {
+    // TODO: Validate "0x"/"0X" prefix and parse hexadecimal digits safely.
+    if (s.size() < 3 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) {
+        return false;
+    }
+    uint32_t value;
+    auto parseResult = std::from_chars(s.data() + 2, s.data() + s.size(), value, 16);
+    if (parseResult.ec != std::errc{} || parseResult.ptr != s.data() + s.size()) {
+        return false;
+    }
+    address = value;
+    return true;
+}
+
+uint16_t Instruction::clampUint16(int64_t value) {
+    // TODO: Clamp value into [0, 65535].
+    return static_cast<uint16_t>(std::clamp<int64_t>(value, 0, UINT16_MAX));
+}
+
+std::string Instruction::toString() const {
+    // TODO: Return formatted representation of this instruction.
+    return rawText;
+}
+
+std::vector<Instruction> InstructionGenerator::generateRandomInstructions(size_t count,
+                                                                          size_t bytes) const {
+    // TODO: Populate vector with `count` randomized MO1 + MO2 (READ/WRITE) instructions.
+    std::vector<Instruction> result;
+    if (bytes < 2) {
+        return result;
+    }
+    result.reserve(count);
+    while (result.size() < count) {
+        result.push_back(generate(bytes, 0));
+    }
+    return result;
+}
+
+size_t InstructionGenerator::rollInstructionCount(const Config& config) const {
+    // TODO: Return random value in [config.minIns, config.maxIns].
+    return roll(config.minIns, config.maxIns);
+}
+
+size_t InstructionGenerator::rollProcessMemorySize(const Config& config) const {
+    // TODO: Pick random power-of-2 size between config.minMemPerProc and config.maxMemPerProc.
+    size_t steps = 0;
+    for (size_t size = config.minMemPerProc; size < config.maxMemPerProc; size *= 2) {
+        ++steps;
+    }
+    return config.minMemPerProc << roll(0, steps);
+}
 
 size_t Config::getTotalFrames() const {
     if (memPerFrame == 0) {
@@ -10,103 +308,41 @@ size_t Config::getTotalFrames() const {
     return maxOverallMem / memPerFrame;
 }
 
-bool Config::isPowerOfTwo(size_t value) {
-    return value != 0 && (value & (value - 1)) == 0;
-}
+bool Config::isPowerOfTwo(size_t value) { return value != 0 && (value & (value - 1)) == 0; }
 
 bool Config::isValidMemorySize(size_t value) {
     return value >= MIN_MEMORY_BYTES && value <= MAX_MEMORY_BYTES && isPowerOfTwo(value);
 }
 
-bool Instruction::parseCustomInstructions(const std::string& rawBlock,
-                                          std::vector<Instruction>& outInstructions,
-                                          std::string& errorMessage) {
-    // TODO: Split rawBlock by ';', ignore empty trailing whitespace, validate count in
-    // [MIN_CUSTOM_INSTRUCTIONS, MAX_CUSTOM_INSTRUCTIONS] (1..50), and parse each statement.
-    (void)rawBlock;
-    outInstructions.clear();
-    errorMessage = "invalid command";
-    return false;
-}
-
-bool Instruction::parseSingleInstruction(const std::string& statement,
-                                         Instruction& outInstruction,
-                                         std::string& errorMessage) {
-    // TODO: Parse PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR, READ, and WRITE syntax.
-    (void)statement;
-    outInstruction = Instruction{};
-    errorMessage = "invalid command";
-    return false;
-}
-
-bool Instruction::parseHexAddress(const std::string& hexStr, uint32_t& outAddress) {
-    // TODO: Validate "0x"/"0X" prefix and parse hexadecimal digits safely.
-    (void)hexStr;
-    outAddress = 0;
-    return false;
-}
-
-uint16_t Instruction::clampUint16(int64_t value) {
-    // TODO: Clamp value into [0, 65535].
-    if (value < 0) {
-        return 0;
-    }
-    if (value > std::numeric_limits<uint16_t>::max()) {
-        return std::numeric_limits<uint16_t>::max();
-    }
-    return static_cast<uint16_t>(value);
-}
-
-std::string Instruction::toString() const {
-    // TODO: Return formatted representation of this instruction.
-    return rawText;
-}
-
-std::vector<Instruction> InstructionGenerator::generateRandomInstructions(
-    size_t count,
-    size_t processMemorySizeBytes) const {
-    // TODO: Populate vector with `count` randomized MO1 + MO2 (READ/WRITE) instructions.
-    (void)count;
-    (void)processMemorySizeBytes;
-    return {};
-}
-
-size_t InstructionGenerator::rollInstructionCount(const Config& config) const {
-    // TODO: Return random value in [config.minIns, config.maxIns].
-    return config.minIns;
-}
-
-size_t InstructionGenerator::rollProcessMemorySize(const Config& config) const {
-    // TODO: Pick random power-of-2 size between config.minMemPerProc and config.maxMemPerProc.
-    return config.minMemPerProc;
-}
-
-Process::Process(int pid,
-                 std::string name,
-                 size_t memorySizeBytes,
-                 size_t pageSizeBytes,
+Process::Process(int pid, std::string name, size_t memorySizeBytes, size_t pageSizeBytes,
                  std::vector<Instruction> instructions)
-    : pid_(pid),
-      name_(std::move(name)),
-      memorySizeBytes_(memorySizeBytes),
+    : pid_(pid), name_(std::move(name)), memorySizeBytes_(memorySizeBytes),
       pageSizeBytes_(pageSizeBytes),
-      numPages_(pageSizeBytes > 0 ? (memorySizeBytes / pageSizeBytes) : 0),
+      numPages_(pageSizeBytes > 0
+                    ? (memorySizeBytes / pageSizeBytes + (memorySizeBytes % pageSizeBytes != 0))
+                    : 0),
       instructions_(std::move(instructions)) {
     // TODO: Capture formatted creation timestamp (e.g., MM/DD/YYYY, HH:MM:SS AM/PM)
     // and handle ceiling division if memorySizeBytes is not divisible by pageSizeBytes.
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    std::ostringstream stamp;
+    stamp << std::put_time(&local, "%m/%d/%Y, %I:%M:%S %p");
+    creationTimestamp_ = stamp.str();
+    cursor_.push_back({&instructions_, 0, 1});
+    seekNext();
 }
 
-int Process::getPid() const {
-    return pid_;
-}
+int Process::getPid() const { return pid_; }
 
-const std::string& Process::getName() const {
-    return name_;
-}
+const std::string& Process::getName() const { return name_; }
 
-const std::string& Process::getCreationTimestamp() const {
-    return creationTimestamp_;
-}
+const std::string& Process::getCreationTimestamp() const { return creationTimestamp_; }
 
 ProcessState Process::getState() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -128,17 +364,11 @@ void Process::setAssignedCoreId(int coreId) {
     assignedCoreId_ = coreId;
 }
 
-size_t Process::getMemorySizeBytes() const {
-    return memorySizeBytes_;
-}
+size_t Process::getMemorySizeBytes() const { return memorySizeBytes_; }
 
-size_t Process::getPageSizeBytes() const {
-    return pageSizeBytes_;
-}
+size_t Process::getPageSizeBytes() const { return pageSizeBytes_; }
 
-size_t Process::getNumPages() const {
-    return numPages_;
-}
+size_t Process::getNumPages() const { return numPages_; }
 
 size_t Process::getCurrentInstructionIndex() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -152,29 +382,69 @@ size_t Process::getTotalInstructions() const {
 
 bool Process::hasNextInstruction() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return currentInstructionIndex_ < instructions_.size();
+    return state_ != ProcessState::MEMORY_VIOLATION && state_ != ProcessState::FINISHED &&
+           !cursor_.empty();
 }
 
 const Instruction& Process::peekCurrentInstruction() const {
     // TODO: Ensure caller checks hasNextInstruction() before peeking; handle nested FOR expansion.
-    static const Instruction emptyInstruction{};
+    static const Instruction empty{};
     std::lock_guard<std::mutex> lock(mutex_);
-    if (currentInstructionIndex_ >= instructions_.size()) {
-        return emptyInstruction;
+    if (cursor_.empty()) {
+        return empty;
     }
-    return instructions_[currentInstructionIndex_];
+    const auto& frame = cursor_.back();
+    return (*frame.body)[frame.index];
+}
+
+// skip loops whose bodies have no executable instructions
+static bool hasWork(const Instruction& i) {
+    return i.type != InstructionType::FOR ||
+           (i.repeatCount &&
+            std::any_of(i.nestedInstructions.begin(), i.nestedInstructions.end(), hasWork));
+}
+
+void Process::seekNext() {
+    // keep the outer instruction index on the loop until its last repeat
+    while (!cursor_.empty()) {
+        auto& frame = cursor_.back();
+        currentInstructionIndex_ = cursor_.front().index;
+        if (frame.index == frame.body->size()) {
+            if (--frame.remaining > 0) {
+                frame.index = 0;
+            } else {
+                cursor_.pop_back();
+                if (!cursor_.empty()) {
+                    ++cursor_.back().index;
+                }
+            }
+            continue;
+        }
+        const auto& instruction = (*frame.body)[frame.index];
+        if (instruction.type != InstructionType::FOR) {
+            return;
+        }
+        if (hasWork(instruction)) {
+            cursor_.push_back({&instruction.nestedInstructions, 0, instruction.repeatCount});
+        } else {
+            ++frame.index;
+        }
+    }
+    currentInstructionIndex_ = instructions_.size();
 }
 
 void Process::advanceInstruction() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (currentInstructionIndex_ < instructions_.size()) {
-        ++currentInstructionIndex_;
+    if (!cursor_.empty()) {
+        ++cursor_.back().index;
+        seekNext();
     }
 }
 
 bool Process::isFinished() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return state_ == ProcessState::FINISHED || currentInstructionIndex_ >= instructions_.size();
+    return state_ == ProcessState::MEMORY_VIOLATION || state_ == ProcessState::FINISHED ||
+           currentInstructionIndex_ >= instructions_.size();
 }
 
 uint32_t Process::getSleepTicksRemaining() const {
@@ -229,18 +499,17 @@ void Process::decrementDelayTick() {
 bool Process::declareVariable(const std::string& varName, uint16_t value) {
     // TODO: If varName already exists, update it; otherwise check symbolTable_.size() < MAX_VARIABLES
     // (64-byte / 32-variable limit) and ignore new declarations if limit is reached.
-    std::lock_guard<std::mutex> lock(mutex_);
-    (void)varName;
-    (void)value;
-    return false;
+    return setVariable(varName, value);
 }
 
 bool Process::setVariable(const std::string& varName, uint16_t value) {
     // TODO: Update existing variable or declare if within 32-variable limit.
     std::lock_guard<std::mutex> lock(mutex_);
-    (void)varName;
-    (void)value;
-    return false;
+    if (symbolTable_.size() >= MAX_VARIABLES && !symbolTable_.count(varName)) {
+        return false;
+    }
+    symbolTable_[varName] = value;
+    return true;
 }
 
 bool Process::getVariable(const std::string& varName, uint16_t& outValue) const {
@@ -252,6 +521,21 @@ bool Process::getVariable(const std::string& varName, uint16_t& outValue) const 
         return false;
     }
     outValue = it->second;
+    return true;
+}
+
+bool Process::getOrDeclareVariable(const std::string& varName, uint16_t& outValue) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = symbolTable_.find(varName);
+    if (it != symbolTable_.end()) {
+        outValue = it->second;
+        return true;
+    }
+    outValue = 0;
+    if (symbolTable_.size() >= MAX_VARIABLES) {
+        return false;
+    }
+    symbolTable_.emplace(varName, 0);
     return true;
 }
 
@@ -272,7 +556,7 @@ size_t Process::getSymbolTableBytesUsed() const {
 
 bool Process::isValidMemoryAddress(uint32_t address, size_t accessBytes) const {
     // TODO: Check for integer overflow and verify address + accessBytes <= memorySizeBytes_.
-    return static_cast<size_t>(address) + accessBytes <= memorySizeBytes_;
+    return address < memorySizeBytes_ && accessBytes <= memorySizeBytes_ - address;
 }
 
 void Process::markMemoryViolation(uint32_t faultingAddress, const std::string& timestamp) {

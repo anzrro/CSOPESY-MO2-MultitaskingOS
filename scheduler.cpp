@@ -1,5 +1,47 @@
 #include "scheduler.h"
 
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
+namespace {
+
+constexpr uint32_t kCycleDurationMs = 10;
+
+std::string formatCurrentTimestamp(const char* pattern) {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&local, pattern);
+    return oss.str();
+}
+
+std::string formatHexAddress(uint32_t address) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << address;
+    return oss.str();
+}
+
+std::string formatBatchProcessName(uint64_t index) {
+    std::ostringstream oss;
+    oss << "process";
+    if (index < 10) {
+        oss << '0';
+    }
+    oss << index;
+    return oss.str();
+}
+
+} // namespace
+
 CPUWorker::CPUWorker(int coreId,
                      Scheduler& scheduler,
                      MemoryManager& memoryManager,
@@ -16,11 +58,15 @@ CPUWorker::~CPUWorker() {
 }
 
 void CPUWorker::start() {
-    // TODO: Set running_ = true and launch workerThread_(&CPUWorker::workerLoop, this).
+    if (running_.exchange(true)) {
+        return;
+    }
+    workerThread_ = std::thread(&CPUWorker::workerLoop, this);
 }
 
 void CPUWorker::stop() {
     running_.store(false);
+    stopCv_.notify_all();
 }
 
 void CPUWorker::join() {
@@ -42,24 +88,264 @@ std::shared_ptr<Process> CPUWorker::getCurrentProcess() const {
     return currentProcess_;
 }
 
+void CPUWorker::sleepForCycle() {
+    std::unique_lock<std::mutex> lock(stopMutex_);
+    stopCv_.wait_for(lock, std::chrono::milliseconds(kCycleDurationMs), [this]() {
+        return !running_.load();
+    });
+}
+
 void CPUWorker::workerLoop() {
-    // TODO: Implement FCFS and Round-Robin CPU scheduling loop with idle/active tick tracking.
+    while (running_.load()) {
+        std::shared_ptr<Process> proc = scheduler_.popNextReadyProcess();
+        if (!proc) {
+            {
+                std::lock_guard<std::mutex> lock(processMutex_);
+                currentProcess_.reset();
+            }
+            busy_.store(false);
+            scheduler_.recordIdleTick();
+            scheduler_.waitForWorkOrCycle(kCycleDurationMs);
+            continue;
+        }
+
+        if (!proc->hasNextInstruction()) {
+            scheduler_.onProcessCompleted(proc);
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(processMutex_);
+            currentProcess_ = proc;
+        }
+        busy_.store(true);
+        proc->setState(ProcessState::RUNNING);
+        proc->setAssignedCoreId(coreId_);
+        proc->resetQuantumTicksUsed();
+
+        while (running_.load()) {
+            const uint64_t currentTick = scheduler_.getCurrentTick();
+            const bool alive = executeOneCycle(proc, currentTick);
+
+            if (!alive) {
+                {
+                    std::lock_guard<std::mutex> lock(processMutex_);
+                    currentProcess_.reset();
+                }
+                busy_.store(false);
+                sleepForCycle();
+                break;
+            }
+
+            if (!proc->hasNextInstruction() &&
+                proc->getState() != ProcessState::SLEEPING) {
+                scheduler_.onProcessCompleted(proc);
+                {
+                    std::lock_guard<std::mutex> lock(processMutex_);
+                    currentProcess_.reset();
+                }
+                busy_.store(false);
+                sleepForCycle();
+                break;
+            }
+
+            if (proc->getState() == ProcessState::SLEEPING) {
+                proc->setAssignedCoreId(-1);
+                proc->resetQuantumTicksUsed();
+                scheduler_.requeueProcess(proc);
+                {
+                    std::lock_guard<std::mutex> lock(processMutex_);
+                    currentProcess_.reset();
+                }
+                busy_.store(false);
+                sleepForCycle();
+                break;
+            }
+
+            if (config_.scheduler == SchedulerType::RR &&
+                proc->getQuantumTicksUsed() >= config_.quantumCycles) {
+                proc->resetQuantumTicksUsed();
+                proc->setState(ProcessState::READY);
+                proc->setAssignedCoreId(-1);
+                scheduler_.requeueProcess(proc);
+                {
+                    std::lock_guard<std::mutex> lock(processMutex_);
+                    currentProcess_.reset();
+                }
+                busy_.store(false);
+                sleepForCycle();
+                break;
+            }
+
+            sleepForCycle();
+        }
+
+        if (!running_.load()) {
+            std::shared_ptr<Process> leftover;
+            {
+                std::lock_guard<std::mutex> lock(processMutex_);
+                leftover = currentProcess_;
+                currentProcess_.reset();
+            }
+            busy_.store(false);
+            if (leftover) {
+                ProcessState state = leftover->getState();
+                if (state == ProcessState::RUNNING) {
+                    leftover->setState(ProcessState::READY);
+                }
+                leftover->setAssignedCoreId(-1);
+            }
+        }
+    }
 }
 
 bool CPUWorker::executeOneCycle(const std::shared_ptr<Process>& process, uint64_t currentTick) {
-    // TODO: Implement busy-waiting delays-per-exec and dispatch executeInstruction().
-    (void)process;
     (void)currentTick;
-    return false;
+    scheduler_.recordActiveTick();
+    const uint64_t activeTick = scheduler_.getCurrentTick();
+
+    if (process->getDelayTicksRemaining() > 0) {
+        process->decrementDelayTick();
+        process->incrementQuantumTicksUsed();
+        return true;
+    }
+
+    if (!process->hasNextInstruction()) {
+        return true;
+    }
+
+    const Instruction instruction = process->peekCurrentInstruction();
+    if (!executeInstruction(*process, instruction, activeTick)) {
+        scheduler_.onProcessMemoryViolation(process, instruction.memoryAddress);
+        return false;
+    }
+
+    process->advanceInstruction();
+    process->incrementQuantumTicksUsed();
+
+    if (process->getState() != ProcessState::SLEEPING &&
+        process->hasNextInstruction() &&
+        config_.delaysPerExec > 0) {
+        process->setDelayTicksRemaining(config_.delaysPerExec);
+    }
+
+    return true;
 }
 
 bool CPUWorker::executeInstruction(Process& process,
                                    const Instruction& instruction,
                                    uint64_t currentTick) {
-    // TODO: Implement PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR, READ, WRITE with demand paging & violation checks.
-    (void)process;
-    (void)instruction;
-    (void)currentTick;
+    switch (instruction.type) {
+    case InstructionType::DECLARE: {
+        MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
+        if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
+            return false;
+        }
+        process.declareVariable(instruction.varName, instruction.literalValue);
+        return true;
+    }
+
+    case InstructionType::ADD:
+    case InstructionType::SUBTRACT: {
+        MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
+        if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
+            return false;
+        }
+
+        uint16_t lhs = 0;
+        if (instruction.isArg1Literal) {
+            lhs = instruction.literalValue;
+        } else {
+            process.getOrDeclareVariable(instruction.arg1, lhs);
+        }
+
+        uint16_t rhs = 0;
+        if (instruction.isArg2Literal) {
+            rhs = static_cast<uint16_t>(std::stoul(instruction.arg2));
+        } else {
+            process.getOrDeclareVariable(instruction.arg2, rhs);
+        }
+
+        const int64_t raw = (instruction.type == InstructionType::ADD)
+            ? (static_cast<int64_t>(lhs) + static_cast<int64_t>(rhs))
+            : (static_cast<int64_t>(lhs) - static_cast<int64_t>(rhs));
+
+        process.setVariable(instruction.varName, Instruction::clampUint16(raw));
+        return true;
+    }
+
+    case InstructionType::READ: {
+        uint16_t value = 0;
+        MemoryAccessResult res = memoryManager_.readUint16(
+            process, instruction.memoryAddress, value, currentTick);
+        if (res == MemoryAccessResult::ACCESS_VIOLATION) {
+            return false;
+        }
+
+        MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
+        if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
+            return false;
+        }
+
+        process.setVariable(instruction.varName, value);
+        return true;
+    }
+
+    case InstructionType::WRITE: {
+        if (!process.isValidMemoryAddress(instruction.memoryAddress, Process::VARIABLE_SIZE_BYTES)) {
+            return false;
+        }
+
+        uint16_t value = 0;
+        if (instruction.isArg1Literal) {
+            value = instruction.literalValue;
+        } else {
+            MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
+            if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
+                return false;
+            }
+            process.getOrDeclareVariable(instruction.arg1, value);
+        }
+
+        MemoryAccessResult res = memoryManager_.writeUint16(
+            process, instruction.memoryAddress, value, currentTick);
+        if (res == MemoryAccessResult::ACCESS_VIOLATION) {
+            return false;
+        }
+        return true;
+    }
+
+    case InstructionType::PRINT: {
+        std::string output = instruction.message;
+        if (!instruction.arg1.empty()) {
+            if (instruction.isArg1Literal) {
+                output += std::to_string(instruction.literalValue);
+            } else {
+                MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
+                if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
+                    return false;
+                }
+                uint16_t value = 0;
+                process.getVariable(instruction.arg1, value);
+                output += std::to_string(value);
+            }
+        }
+        process.appendLog(formatCurrentTimestamp("%m/%d/%Y, %I:%M:%S %p"), coreId_, output);
+        return true;
+    }
+
+    case InstructionType::SLEEP: {
+        if (instruction.literalValue > 0) {
+            process.setSleepTicksRemaining(instruction.literalValue);
+            process.setState(ProcessState::SLEEPING);
+        }
+        return true;
+    }
+
+    case InstructionType::FOR:
+        return true;
+    }
+
     return true;
 }
 
@@ -72,37 +358,83 @@ Scheduler::~Scheduler() {
 }
 
 void Scheduler::initialize(const Config& config) {
-    // TODO: Store config_, create config_.numCpu CPUWorker instances, and start them.
+    if (initialized_.load()) {
+        shutdown();
+    }
+
     config_ = config;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        readyQueue_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(registryMutex_);
+        processRegistry_.clear();
+    }
+
+    nextPid_.store(1);
+    idleCpuTicks_.store(0);
+    activeCpuTicks_.store(0);
+    totalCpuTicks_.store(0);
+    globalCycles_.store(0);
+    batchProcessCounter_.store(1);
+
+    workers_.clear();
+    workers_.reserve(config_.numCpu);
+    for (uint32_t i = 0; i < config_.numCpu; ++i) {
+        workers_.push_back(std::make_unique<CPUWorker>(
+            static_cast<int>(i), *this, memoryManager_, config_));
+    }
+
     initialized_.store(true);
+    for (auto& worker : workers_) {
+        if (worker) {
+            worker->start();
+        }
+    }
 }
 
 void Scheduler::shutdown() {
-    // TODO: Stop batch generation, wake/stop/join workers_, and clear state.
     stopBatchProcessGeneration();
+    initialized_.store(false);
+
     for (auto& worker : workers_) {
         if (worker) {
             worker->stop();
         }
     }
     queueCv_.notify_all();
+    batchCv_.notify_all();
+
     for (auto& worker : workers_) {
         if (worker) {
             worker->join();
         }
     }
     workers_.clear();
-    initialized_.store(false);
+
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        readyQueue_.clear();
+    }
 }
 
 void Scheduler::startBatchProcessGeneration() {
-    // TODO: Start batchThread_ running batchGeneratorLoop() if not already running.
-    batchRunning_.store(true);
+    if (!initialized_.load()) {
+        return;
+    }
+    if (batchRunning_.exchange(true)) {
+        return;
+    }
+    if (batchThread_.joinable()) {
+        batchThread_.join();
+    }
+    batchThread_ = std::thread(&Scheduler::batchGeneratorLoop, this);
 }
 
 void Scheduler::stopBatchProcessGeneration() {
-    // TODO: Signal batchRunning_ = false and join batchThread_ if joinable.
     batchRunning_.store(false);
+    batchCv_.notify_all();
     if (batchThread_.joinable()) {
         batchThread_.join();
     }
@@ -112,28 +444,67 @@ bool Scheduler::isBatchGenerationRunning() const {
     return batchRunning_.load();
 }
 
+std::shared_ptr<Process> Scheduler::registerAndEnqueueProcess(const std::string& name,
+                                                              size_t memorySizeBytes,
+                                                              std::vector<Instruction> instructions,
+                                                              std::string& errorMessage) {
+    if (!initialized_.load()) {
+        errorMessage = "Scheduler is not initialized.";
+        return nullptr;
+    }
+    if (name.empty()) {
+        errorMessage = "Process name cannot be empty.";
+        return nullptr;
+    }
+    if (!Config::isValidMemorySize(memorySizeBytes)) {
+        errorMessage = "invalid memory allocation";
+        return nullptr;
+    }
+
+    std::shared_ptr<Process> process;
+    {
+        std::lock_guard<std::mutex> lock(registryMutex_);
+        if (processRegistry_.find(name) != processRegistry_.end()) {
+            errorMessage = "Process '" + name + "' already exists.";
+            return nullptr;
+        }
+
+        const int pid = nextPid_.fetch_add(1);
+        process = std::make_shared<Process>(
+            pid, name, memorySizeBytes, config_.memPerFrame, std::move(instructions));
+        processRegistry_.emplace(name, process);
+    }
+
+    memoryManager_.registerProcess(process);
+
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        readyQueue_.push_back(process);
+    }
+    queueCv_.notify_one();
+    errorMessage.clear();
+    return process;
+}
+
 std::shared_ptr<Process> Scheduler::createProcess(const std::string& name,
                                                   size_t memorySizeBytes,
                                                   std::string& errorMessage) {
-    // TODO: Check duplicate process name, generate instructions via instructionGenerator_,
-    // construct Process, register with memoryManager_, and push to readyQueue_.
-    (void)name;
-    (void)memorySizeBytes;
-    errorMessage = "Scheduler::createProcess not yet implemented.";
-    return nullptr;
+    const size_t instructionCount = instructionGenerator_.rollInstructionCount(config_);
+    std::vector<Instruction> instructions =
+        instructionGenerator_.generateRandomInstructions(instructionCount, memorySizeBytes);
+    return registerAndEnqueueProcess(name, memorySizeBytes, std::move(instructions), errorMessage);
 }
 
 std::shared_ptr<Process> Scheduler::createCustomProcess(const std::string& name,
                                                         size_t memorySizeBytes,
                                                         const std::vector<Instruction>& instructions,
                                                         std::string& errorMessage) {
-    // TODO: Check duplicate process name, construct Process with custom instructions,
-    // register with memoryManager_, and push to readyQueue_.
-    (void)name;
-    (void)memorySizeBytes;
-    (void)instructions;
-    errorMessage = "Scheduler::createCustomProcess not yet implemented.";
-    return nullptr;
+    if (instructions.size() < Instruction::MIN_CUSTOM_INSTRUCTIONS ||
+        instructions.size() > Instruction::MAX_CUSTOM_INSTRUCTIONS) {
+        errorMessage = "invalid command";
+        return nullptr;
+    }
+    return registerAndEnqueueProcess(name, memorySizeBytes, instructions, errorMessage);
 }
 
 std::shared_ptr<Process> Scheduler::getProcess(const std::string& name) const {
@@ -152,64 +523,152 @@ std::vector<std::shared_ptr<Process>> Scheduler::getAllProcesses() const {
     for (const auto& pair : processRegistry_) {
         result.push_back(pair.second);
     }
+    std::sort(result.begin(), result.end(),
+              [](const std::shared_ptr<Process>& a, const std::shared_ptr<Process>& b) {
+                  return a->getPid() < b->getPid();
+              });
     return result;
 }
 
 std::vector<std::shared_ptr<Process>> Scheduler::getRunningProcesses() const {
-    // TODO: Filter processRegistry_ for active/ready/running/sleeping processes.
-    return {};
+    const std::vector<std::shared_ptr<Process>> all = getAllProcesses();
+    std::vector<std::shared_ptr<Process>> running;
+    for (const auto& proc : all) {
+        if (!proc) {
+            continue;
+        }
+        const ProcessState state = proc->getState();
+        if (state == ProcessState::READY ||
+            state == ProcessState::RUNNING ||
+            state == ProcessState::SLEEPING) {
+            running.push_back(proc);
+        }
+    }
+    return running;
 }
 
 std::vector<std::shared_ptr<Process>> Scheduler::getFinishedProcesses() const {
-    // TODO: Filter processRegistry_ for FINISHED processes.
-    return {};
+    const std::vector<std::shared_ptr<Process>> all = getAllProcesses();
+    std::vector<std::shared_ptr<Process>> finished;
+    for (const auto& proc : all) {
+        if (!proc) {
+            continue;
+        }
+        if (proc->getState() == ProcessState::FINISHED) {
+            finished.push_back(proc);
+        }
+    }
+    return finished;
 }
 
 std::shared_ptr<Process> Scheduler::popNextReadyProcess() {
-    // TODO: Pop next process eligible to run from readyQueue_.
     std::lock_guard<std::mutex> lock(queueMutex_);
-    if (readyQueue_.empty()) {
-        return nullptr;
+    for (auto it = readyQueue_.begin(); it != readyQueue_.end();) {
+        const std::shared_ptr<Process> proc = *it;
+        if (!proc) {
+            it = readyQueue_.erase(it);
+            continue;
+        }
+        const ProcessState state = proc->getState();
+        if (state == ProcessState::FINISHED || state == ProcessState::MEMORY_VIOLATION) {
+            it = readyQueue_.erase(it);
+            continue;
+        }
+        if (state == ProcessState::SLEEPING && proc->getSleepTicksRemaining() > 0) {
+            ++it;
+            continue;
+        }
+        readyQueue_.erase(it);
+        return proc;
     }
-    auto proc = readyQueue_.front();
-    readyQueue_.pop_front();
-    return proc;
+    return nullptr;
+}
+
+void Scheduler::waitForWorkOrCycle(uint32_t timeoutMs) {
+    std::unique_lock<std::mutex> lock(queueMutex_);
+    queueCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this]() {
+        if (!initialized_.load()) {
+            return true;
+        }
+        for (const auto& proc : readyQueue_) {
+            if (!proc) {
+                continue;
+            }
+            const ProcessState state = proc->getState();
+            if (state == ProcessState::READY ||
+                (state == ProcessState::SLEEPING && proc->getSleepTicksRemaining() == 0)) {
+                return true;
+            }
+        }
+        return false;
+    });
 }
 
 void Scheduler::requeueProcess(const std::shared_ptr<Process>& process) {
-    // TODO: Push preempted/sleeping process back to readyQueue_ and notify workers.
-    std::lock_guard<std::mutex> lock(queueMutex_);
-    if (process) {
-        readyQueue_.push_back(process);
-        queueCv_.notify_one();
+    if (!process) {
+        return;
     }
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        readyQueue_.push_back(process);
+    }
+    queueCv_.notify_one();
 }
 
 void Scheduler::onProcessCompleted(const std::shared_ptr<Process>& process) {
-    // TODO: Mark process FINISHED and call memoryManager_.releaseProcess(process->getPid()).
     if (process) {
         process->setState(ProcessState::FINISHED);
+        process->setAssignedCoreId(-1);
         memoryManager_.releaseProcess(process->getPid());
     }
 }
 
 void Scheduler::onProcessMemoryViolation(const std::shared_ptr<Process>& process,
                                          uint32_t faultingAddress) {
-    // TODO: Capture timestamp <HH:MM:SS>, mark process MEMORY_VIOLATION, and release its memory.
     if (process) {
-        process->markMemoryViolation(faultingAddress, "00:00:00");
+        process->markMemoryViolation(faultingAddress, formatCurrentTimestamp("%H:%M:%S"));
+        process->setAssignedCoreId(-1);
         memoryManager_.releaseProcess(process->getPid());
     }
 }
 
 void Scheduler::recordIdleTick() {
     idleCpuTicks_.fetch_add(1);
-    totalCpuTicks_.fetch_add(1);
+    const uint64_t newTotal = totalCpuTicks_.fetch_add(1) + 1;
+    onTickAdvanced(newTotal);
 }
 
 void Scheduler::recordActiveTick() {
     activeCpuTicks_.fetch_add(1);
-    totalCpuTicks_.fetch_add(1);
+    const uint64_t newTotal = totalCpuTicks_.fetch_add(1) + 1;
+    onTickAdvanced(newTotal);
+}
+
+void Scheduler::onTickAdvanced(uint64_t newTotalTicks) {
+    if (config_.numCpu > 0 && (newTotalTicks % config_.numCpu) == 0) {
+        globalCycles_.fetch_add(1);
+        wakeSleepingProcesses();
+        batchCv_.notify_all();
+    }
+}
+
+void Scheduler::wakeSleepingProcesses() {
+    bool wokeAny = false;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        for (const auto& proc : readyQueue_) {
+            if (proc && proc->getState() == ProcessState::SLEEPING) {
+                proc->decrementSleepTick();
+                if (proc->getSleepTicksRemaining() == 0) {
+                    proc->setState(ProcessState::READY);
+                    wokeAny = true;
+                }
+            }
+        }
+    }
+    if (wokeAny) {
+        queueCv_.notify_all();
+    }
 }
 
 uint64_t Scheduler::getCurrentTick() const {
@@ -217,12 +676,18 @@ uint64_t Scheduler::getCurrentTick() const {
 }
 
 CpuTickStats Scheduler::getCpuStats() const {
-    // TODO: Populate activeCores by querying workers_[i]->isBusy().
     CpuTickStats stats;
     stats.idleCpuTicks = idleCpuTicks_.load();
     stats.activeCpuTicks = activeCpuTicks_.load();
     stats.totalCpuTicks = totalCpuTicks_.load();
     stats.totalCores = static_cast<int>(workers_.size());
+    int active = 0;
+    for (const auto& worker : workers_) {
+        if (worker && worker->isBusy()) {
+            ++active;
+        }
+    }
+    stats.activeCores = active;
     return stats;
 }
 
@@ -231,35 +696,181 @@ const Config& Scheduler::getConfig() const {
 }
 
 std::string Scheduler::formatProcessSmi() const {
-    // TODO: Query getCpuStats(), getRunningProcesses(), and memoryManager_.getStats()
-    // to render PROCESS-SMI summary.
-    return "";
+    const CpuTickStats cpu = getCpuStats();
+    const MemoryStats mem = memoryManager_.getStats();
+    const std::vector<std::shared_ptr<Process>> running = getRunningProcesses();
+
+    const uint64_t cpuUtil = cpu.totalCores > 0
+        ? (static_cast<uint64_t>(cpu.activeCores) * 100ULL) / static_cast<uint64_t>(cpu.totalCores)
+        : 0;
+    const uint64_t memUtil = mem.totalMemoryBytes > 0
+        ? (static_cast<uint64_t>(mem.usedMemoryBytes) * 100ULL) / static_cast<uint64_t>(mem.totalMemoryBytes)
+        : 0;
+
+    std::ostringstream oss;
+    oss << "--------------------------------------------\n"
+        << "| PROCESS-SMI V01.00 Driver Version: 01.00 |\n"
+        << "--------------------------------------------\n"
+        << "CPU-Util: " << cpuUtil << "%\n"
+        << "Memory Usage: " << mem.usedMemoryBytes << "B / " << mem.totalMemoryBytes << "B\n"
+        << "Memory Util: " << memUtil << "%\n\n"
+        << "============================================\n"
+        << "Running processes and memory usage:\n"
+        << "--------------------------------------------\n";
+
+    if (running.empty()) {
+        oss << "No running processes.\n";
+    } else {
+        for (const auto& proc : running) {
+            const size_t residentBytes = memoryManager_.getProcessResidentMemoryBytes(proc->getPid());
+            oss << proc->getName() << " " << residentBytes << "B\n";
+        }
+    }
+
+    oss << "--------------------------------------------\n";
+    return oss.str();
 }
 
 std::string Scheduler::formatProcessScreenSmi(const Process& process) const {
-    // TODO: Render process name, ID, logs, and instruction progress (or Finished!).
-    (void)process;
-    return "";
+    std::ostringstream oss;
+    oss << "Process name: " << process.getName() << '\n'
+        << "ID: " << process.getPid() << '\n'
+        << "Logs:\n";
+
+    const std::vector<ProcessLogEntry> logs = process.getLogs();
+    for (const auto& entry : logs) {
+        oss << "(" << entry.timestamp << ") Core:" << entry.coreId
+            << " \"" << entry.message << "\"\n";
+    }
+
+    oss << '\n';
+    const ProcessState state = process.getState();
+    const MemoryViolationInfo violation = process.getMemoryViolationInfo();
+    if (state == ProcessState::MEMORY_VIOLATION || violation.occurred) {
+        oss << "Process " << process.getName()
+            << " shut down due to memory access violation error that occurred at "
+            << violation.timestamp << ". "
+            << formatHexAddress(violation.faultingAddress) << " invalid.\n";
+    } else if (state == ProcessState::FINISHED || process.isFinished()) {
+        oss << "Finished!\n";
+    } else {
+        oss << "Current instruction line: " << process.getCurrentInstructionIndex() << '\n'
+            << "Lines of code: " << process.getTotalInstructions() << '\n';
+    }
+    return oss.str();
 }
 
 std::string Scheduler::formatVmstat() const {
-    // TODO: Render total/used/free memory in bytes, idle/active/total CPU ticks,
-    // and num paged in / num paged out from memoryManager_.getStats().
-    return "";
+    const MemoryStats mem = memoryManager_.getStats();
+    const CpuTickStats cpu = getCpuStats();
+
+    std::ostringstream oss;
+    oss << std::setw(12) << mem.totalMemoryBytes << " B total memory\n"
+        << std::setw(12) << mem.usedMemoryBytes << " B used memory\n"
+        << std::setw(12) << mem.freeMemoryBytes << " B free memory\n"
+        << std::setw(12) << cpu.idleCpuTicks << " idle cpu ticks\n"
+        << std::setw(12) << cpu.activeCpuTicks << " active cpu ticks\n"
+        << std::setw(12) << cpu.totalCpuTicks << " total cpu ticks\n"
+        << std::setw(12) << mem.numPagedIn << " num paged in\n"
+        << std::setw(12) << mem.numPagedOut << " num paged out\n";
+    return oss.str();
 }
 
 std::string Scheduler::formatScreenLs() const {
-    // TODO: Render CPU utilization, cores used/available, running processes, and finished processes.
-    return "";
+    const CpuTickStats cpu = getCpuStats();
+    const std::vector<std::shared_ptr<Process>> running = getRunningProcesses();
+    const std::vector<std::shared_ptr<Process>> finished = getFinishedProcesses();
+
+    const int availableCores = std::max(0, cpu.totalCores - cpu.activeCores);
+    const uint64_t cpuUtil = cpu.totalCores > 0
+        ? (static_cast<uint64_t>(cpu.activeCores) * 100ULL) / static_cast<uint64_t>(cpu.totalCores)
+        : 0;
+
+    std::ostringstream oss;
+    oss << "CPU utilization: " << cpuUtil << "%\n"
+        << "Cores used: " << cpu.activeCores << '\n'
+        << "Cores available: " << availableCores << "\n\n"
+        << "--------------------------------------\n"
+        << "Running processes:\n";
+
+    if (running.empty()) {
+        oss << "None\n";
+    } else {
+        for (const auto& proc : running) {
+            const int coreId = proc->getAssignedCoreId();
+            oss << std::left << std::setw(14) << proc->getName()
+                << " (" << proc->getCreationTimestamp() << ")   ";
+            if (coreId >= 0) {
+                oss << "Core: " << coreId;
+            } else {
+                oss << "Core: N/A";
+            }
+            oss << "   " << proc->getCurrentInstructionIndex()
+                << " / " << proc->getTotalInstructions() << '\n';
+        }
+    }
+
+    oss << "\nFinished processes:\n";
+    if (finished.empty()) {
+        oss << "None\n";
+    } else {
+        for (const auto& proc : finished) {
+            oss << std::left << std::setw(14) << proc->getName()
+                << " (" << proc->getCreationTimestamp() << ")   Finished   "
+                << proc->getTotalInstructions() << " / " << proc->getTotalInstructions() << '\n';
+        }
+    }
+
+    oss << "--------------------------------------\n";
+    return oss.str();
 }
 
 bool Scheduler::writeReportUtil(const std::string& outputFilePath) const {
-    // TODO: Write formatScreenLs() to outputFilePath.
-    (void)outputFilePath;
-    return false;
+    std::ofstream out(outputFilePath, std::ios::trunc);
+    if (!out.is_open()) {
+        return false;
+    }
+    out << formatScreenLs();
+    return static_cast<bool>(out);
 }
 
 void Scheduler::batchGeneratorLoop() {
-    // TODO: Every config_.batchProcessFreq CPU cycles, roll memory size & instruction count
-    // and call createProcess(...).
+    uint64_t lastGeneratedCycle = globalCycles_.load();
+
+    while (batchRunning_.load()) {
+        {
+            std::unique_lock<std::mutex> lock(batchMutex_);
+            batchCv_.wait_for(lock, std::chrono::milliseconds(50), [this, lastGeneratedCycle]() {
+                if (!batchRunning_.load()) {
+                    return true;
+                }
+                const uint64_t currentCycle = globalCycles_.load();
+                return currentCycle >= lastGeneratedCycle &&
+                       (currentCycle - lastGeneratedCycle) >= config_.batchProcessFreq;
+            });
+        }
+
+        if (!batchRunning_.load()) {
+            break;
+        }
+
+        while (batchRunning_.load()) {
+            const uint64_t currentCycle = globalCycles_.load();
+            if (currentCycle < lastGeneratedCycle ||
+                (currentCycle - lastGeneratedCycle) < config_.batchProcessFreq) {
+                break;
+            }
+            lastGeneratedCycle += config_.batchProcessFreq;
+
+            std::string name;
+            do {
+                const uint64_t idx = batchProcessCounter_.fetch_add(1);
+                name = formatBatchProcessName(idx);
+            } while (getProcess(name) != nullptr);
+
+            const size_t memSize = instructionGenerator_.rollProcessMemorySize(config_);
+            std::string err;
+            createProcess(name, memSize, err);
+        }
+    }
 }

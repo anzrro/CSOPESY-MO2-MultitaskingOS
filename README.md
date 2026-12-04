@@ -19,7 +19,7 @@
 
 ### Track 4: Scheduler, CPU Workers & System Monitors
 
-**Assignee:** []  
+**Assignee:** [ezppectre]  
 **Files:** `scheduler.h`, `scheduler.cpp`
 
 ## How to Run

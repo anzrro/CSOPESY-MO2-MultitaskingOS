@@ -139,6 +139,8 @@ struct ProcessLogEntry {
     std::string message;
 };
 
+class MemoryManager;
+
 class Process {
 public:
     static constexpr size_t SYMBOL_TABLE_SIZE_BYTES = 64;
@@ -150,7 +152,8 @@ public:
             std::string name,
             size_t memorySizeBytes,
             size_t pageSizeBytes,
-            std::vector<Instruction> instructions);
+            std::vector<Instruction> instructions,
+            MemoryManager* memoryManager = nullptr);
 
     // Identity & metadata
     int getPid() const;
@@ -191,11 +194,12 @@ public:
 
     // Symbol table (64-byte segment, max 32 uint16_t variables)
     // TODO: Ignore new variable declarations once MAX_VARIABLES (32) is reached.
-    bool declareVariable(const std::string& varName, uint16_t value);
-    bool setVariable(const std::string& varName, uint16_t value);
-    bool getVariable(const std::string& varName, uint16_t& outValue) const;
+    bool declareVariable(const std::string& varName, uint16_t value, uint64_t tick = 0);
+    bool setVariable(const std::string& varName, uint16_t value, uint64_t tick = 0);
+    bool getVariable(const std::string& varName, uint16_t& outValue, uint64_t tick = 0) const;
     // create an arithmetic operand with value 0 on first use
-    bool getOrDeclareVariable(const std::string& varName, uint16_t& outValue);
+    bool getOrDeclareVariable(const std::string& varName, uint16_t& outValue, uint64_t tick = 0);
+    bool canDeclareVariables(const Instruction& instruction) const;
     bool hasVariable(const std::string& varName) const;
     size_t getVariableCount() const;
     size_t getSymbolTableBytesUsed() const;
@@ -236,7 +240,14 @@ private:
     uint32_t delayTicksRemaining_ = 0;
 
     // 64-byte symbol table segment storing up to 32 uint16_t variables
-    std::unordered_map<std::string, uint16_t> symbolTable_;
+    struct VariableSlot {
+        uint16_t address;
+        uint16_t standaloneValue; // used by processes constructed without a pager
+    };
+    std::unordered_map<std::string, VariableSlot> symbolTable_;
+    MemoryManager* memoryManager_;
+    bool setVariableLocked(const std::string& varName, uint16_t value, uint64_t tick);
+    bool readSlot(const VariableSlot& slot, uint16_t& value, uint64_t tick = 0) const;
     MemoryViolationInfo violationInfo_;
     std::vector<ProcessLogEntry> logs_;
 

@@ -359,7 +359,7 @@ MemoryAccessResult MemoryManager::ensurePageLoaded(Process& process,
 //   2. Is the page already in a frame?             If yes -> SUCCESS.
 //   3. Otherwise it's a PAGE FAULT: find a free frame, or evict a victim.
 //   4. Load the page into that frame.
-MemoryAccessResult MemoryManager::ensurePageLoadedLocked(Process& process,
+MemoryAccessResult MemoryManager::ensurePageLoadedLocked(const Process& process,
                                                          size_t pageNumber,
                                                          uint64_t currentTick) {
     auto tableIt = pageTables_.find(process.getPid());
@@ -424,7 +424,7 @@ MemoryAccessResult MemoryManager::ensureSymbolTableLoaded(Process& process, uint
 
 // Converts a virtual address (like 0x500) into a real index in physicalMemory_.
 // A page fault is handled automatically if the page isn't in RAM yet.
-MemoryAccessResult MemoryManager::translateAddress(Process& process,
+MemoryAccessResult MemoryManager::translateAddress(const Process& process,
                                                    uint64_t virtualAddress,
                                                    uint64_t currentTick,
                                                    size_t& outPhysicalIndex) {
@@ -449,7 +449,7 @@ MemoryAccessResult MemoryManager::translateAddress(Process& process,
     return result;
 }
 
-MemoryAccessResult MemoryManager::readUint16(Process& process,
+MemoryAccessResult MemoryManager::readUint16(const Process& process,
                                              uint64_t virtualAddress,
                                              uint16_t& outValue,
                                              uint64_t currentTick) {
@@ -616,7 +616,7 @@ bool MemoryManager::evictFrame(int frameIndex) {
     return true;
 }
 
-bool MemoryManager::loadPageIntoFrame(Process& process,
+bool MemoryManager::loadPageIntoFrame(const Process& process,
                                       size_t pageNumber,
                                       int frameIndex,
                                       uint64_t currentTick) {

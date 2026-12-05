@@ -274,9 +274,7 @@ CPUWorker::ExecutionOutcome CPUWorker::executeOneCycle(const std::shared_ptr<Pro
     process->advanceInstruction();
     process->incrementQuantumTicksUsed();
 
-    if (process->getState() != ProcessState::SLEEPING &&
-        process->hasNextInstruction() &&
-        config_.delaysPerExec > 0) {
+    if (process->hasNextInstruction() && config_.delaysPerExec > 0) {
         process->setDelayTicksRemaining(config_.delaysPerExec);
     }
 
@@ -286,6 +284,11 @@ CPUWorker::ExecutionOutcome CPUWorker::executeOneCycle(const std::shared_ptr<Pro
 CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
                                                           const Instruction& instruction,
                                                           uint64_t currentTick) {
+    if ((instruction.type == InstructionType::DECLARE || instruction.type == InstructionType::READ ||
+         instruction.type == InstructionType::ADD || instruction.type == InstructionType::SUBTRACT) &&
+        !process.canDeclareVariables(instruction)) {
+        return ExecutionOutcome::COMPLETED;
+    }
     switch (instruction.type) {
     case InstructionType::DECLARE: {
         MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
@@ -295,7 +298,7 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
         if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
             return ExecutionOutcome::RETRY_MEMORY;
         }
-        process.declareVariable(instruction.varName, instruction.literalValue);
+        process.declareVariable(instruction.varName, instruction.literalValue, currentTick);
         return ExecutionOutcome::COMPLETED;
     }
 
@@ -313,21 +316,21 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
         if (instruction.isArg1Literal) {
             lhs = instruction.literalValue;
         } else {
-            process.getOrDeclareVariable(instruction.arg1, lhs);
+            process.getOrDeclareVariable(instruction.arg1, lhs, currentTick);
         }
 
         uint16_t rhs = 0;
         if (instruction.isArg2Literal) {
             rhs = instruction.literalValue2;
         } else {
-            process.getOrDeclareVariable(instruction.arg2, rhs);
+            process.getOrDeclareVariable(instruction.arg2, rhs, currentTick);
         }
 
         const int64_t raw = (instruction.type == InstructionType::ADD)
             ? (static_cast<int64_t>(lhs) + static_cast<int64_t>(rhs))
             : (static_cast<int64_t>(lhs) - static_cast<int64_t>(rhs));
 
-        process.setVariable(instruction.varName, Instruction::clampUint16(raw));
+        process.setVariable(instruction.varName, Instruction::clampUint16(raw), currentTick);
         return ExecutionOutcome::COMPLETED;
     }
 
@@ -350,7 +353,7 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
             return ExecutionOutcome::RETRY_MEMORY;
         }
 
-        process.setVariable(instruction.varName, value);
+        process.setVariable(instruction.varName, value, currentTick);
         return ExecutionOutcome::COMPLETED;
     }
 
@@ -371,7 +374,7 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
                 return ExecutionOutcome::RETRY_MEMORY;
             }
             // Read undeclared variables as 0 without consuming a symbol table slot.
-            process.getVariable(instruction.arg1, value);
+            process.getVariable(instruction.arg1, value, currentTick);
         }
 
         MemoryAccessResult res = memoryManager_.writeUint16(
@@ -403,7 +406,7 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
                             return ExecutionOutcome::RETRY_MEMORY;
                         }
                         uint16_t value = 0;
-                        process.getVariable(instruction.arg1, value);
+                        process.getVariable(instruction.arg1, value, currentTick);
                         output += std::to_string(value);
                     }
                 }
@@ -431,7 +434,7 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
             for (const auto& part : instruction.printParts) {
                 if (part.isVariable) {
                     uint16_t value = 0;
-                    process.getVariable(part.text, value);
+                    process.getVariable(part.text, value, currentTick);
                     output += std::to_string(value);
                 } else {
                     output += part.text;
@@ -582,7 +585,7 @@ std::shared_ptr<Process> Scheduler::registerAndEnqueueProcess(const std::string&
 
         const int pid = nextPid_.fetch_add(1);
         process = std::make_shared<Process>(
-            pid, name, memorySizeBytes, config_.memPerFrame, std::move(instructions));
+            pid, name, memorySizeBytes, config_.memPerFrame, std::move(instructions), &memoryManager_);
         processRegistry_.emplace(name, process);
     }
 
@@ -843,15 +846,11 @@ std::string Scheduler::formatProcessSmi() const {
         << "Running processes and memory usage:\n"
         << "--------------------------------------------\n";
 
-    bool printedAny = false;
     for (const auto& proc : running) {
         const size_t residentBytes = memoryManager_.getProcessResidentMemoryBytes(proc->getPid());
-        if (residentBytes > 0) {
-            oss << proc->getName() << " " << residentBytes << "B\n";
-            printedAny = true;
-        }
+        oss << proc->getName() << " " << residentBytes << "B\n";
     }
-    if (!printedAny) {
+    if (running.empty()) {
         oss << "No running processes.\n";
     }
 

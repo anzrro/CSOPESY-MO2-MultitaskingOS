@@ -1,4 +1,5 @@
 #include "process.h"
+#include "memory.h"
 
 #include <algorithm>
 #include <cctype>
@@ -302,7 +303,7 @@ Instruction generate(size_t bytes, unsigned depth) {
     size_t value = roll(0, 30);
     switch (instructionType) {
         case 0:
-            line << "PRINT(\"Value: \" + x)";
+            line << "PRINT()";
             break;
         case 1:
             line << "DECLARE x " << value;
@@ -424,13 +425,13 @@ bool Config::isValidMemorySize(size_t value) {
 }
 
 Process::Process(int pid, std::string name, size_t memorySizeBytes, size_t pageSizeBytes,
-                 std::vector<Instruction> instructions)
+                 std::vector<Instruction> instructions, MemoryManager* memoryManager)
     : pid_(pid), name_(std::move(name)), memorySizeBytes_(memorySizeBytes),
       pageSizeBytes_(pageSizeBytes),
       numPages_(pageSizeBytes > 0
                     ? (memorySizeBytes / pageSizeBytes + (memorySizeBytes % pageSizeBytes != 0))
                     : 0),
-      instructions_(std::move(instructions)) {
+      instructions_(std::move(instructions)), memoryManager_(memoryManager) {
     // TODO: Capture formatted creation timestamp (e.g., MM/DD/YYYY, HH:MM:SS AM/PM)
     // and handle ceiling division if memorySizeBytes is not divisible by pageSizeBytes.
     std::time_t now = std::time(nullptr);
@@ -604,23 +605,46 @@ void Process::decrementDelayTick() {
     }
 }
 
-bool Process::declareVariable(const std::string& varName, uint16_t value) {
+bool Process::declareVariable(const std::string& varName, uint16_t value, uint64_t tick) {
     // TODO: If varName already exists, update it; otherwise check symbolTable_.size() < MAX_VARIABLES
     // (64-byte / 32-variable limit) and ignore new declarations if limit is reached.
-    return setVariable(varName, value);
+    return setVariable(varName, value, tick);
 }
 
-bool Process::setVariable(const std::string& varName, uint16_t value) {
+bool Process::setVariable(const std::string& varName, uint16_t value, uint64_t tick) {
     // TODO: Update existing variable or declare if within 32-variable limit.
     std::lock_guard<std::mutex> lock(mutex_);
-    if (symbolTable_.size() >= MAX_VARIABLES && !symbolTable_.count(varName)) {
+    return setVariableLocked(varName, value, tick);
+}
+
+bool Process::setVariableLocked(const std::string& varName, uint16_t value, uint64_t tick) {
+    auto it = symbolTable_.find(varName);
+    bool isNew = it == symbolTable_.end();
+    if (isNew && symbolTable_.size() >= MAX_VARIABLES) {
         return false;
     }
-    symbolTable_[varName] = value;
+    uint16_t address = isNew ? static_cast<uint16_t>(symbolTable_.size() * VARIABLE_SIZE_BYTES)
+                             : it->second.address;
+    if (memoryManager_) {
+        auto result = memoryManager_->writeUint16(*this, address, value, tick);
+        if (result != MemoryAccessResult::SUCCESS && result != MemoryAccessResult::PAGE_FAULT_RESOLVED) {
+            return false;
+        }
+    }
+    symbolTable_[varName] = {address, static_cast<uint16_t>(memoryManager_ ? 0 : value)};
     return true;
 }
 
-bool Process::getVariable(const std::string& varName, uint16_t& outValue) const {
+bool Process::readSlot(const VariableSlot& slot, uint16_t& value, uint64_t tick) const {
+    if (!memoryManager_) {
+        value = slot.standaloneValue;
+        return true;
+    }
+    auto result = memoryManager_->readUint16(*this, slot.address, value, tick);
+    return result == MemoryAccessResult::SUCCESS || result == MemoryAccessResult::PAGE_FAULT_RESOLVED;
+}
+
+bool Process::getVariable(const std::string& varName, uint16_t& outValue, uint64_t tick) const {
     // TODO: Look up variable in symbolTable_; return 0 or false if undeclared per spec.
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = symbolTable_.find(varName);
@@ -628,23 +652,37 @@ bool Process::getVariable(const std::string& varName, uint16_t& outValue) const 
         outValue = 0;
         return false;
     }
-    outValue = it->second;
-    return true;
+    return readSlot(it->second, outValue, tick);
 }
 
-bool Process::getOrDeclareVariable(const std::string& varName, uint16_t& outValue) {
+bool Process::getOrDeclareVariable(const std::string& varName, uint16_t& outValue, uint64_t tick) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = symbolTable_.find(varName);
     if (it != symbolTable_.end()) {
-        outValue = it->second;
-        return true;
+        return readSlot(it->second, outValue, tick);
     }
     outValue = 0;
-    if (symbolTable_.size() >= MAX_VARIABLES) {
-        return false;
+    return setVariableLocked(varName, 0, tick);
+}
+
+bool Process::canDeclareVariables(const Instruction& instruction) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t required = symbolTable_.size();
+    if (!symbolTable_.count(instruction.varName)) {
+        ++required;
     }
-    symbolTable_.emplace(varName, 0);
-    return true;
+    if (instruction.type == InstructionType::ADD || instruction.type == InstructionType::SUBTRACT) {
+        if (!instruction.isArg1Literal && instruction.arg1 != instruction.varName &&
+            !symbolTable_.count(instruction.arg1)) {
+            ++required;
+        }
+        if (!instruction.isArg2Literal && instruction.arg2 != instruction.varName &&
+            (instruction.isArg1Literal || instruction.arg2 != instruction.arg1) &&
+            !symbolTable_.count(instruction.arg2)) {
+            ++required;
+        }
+    }
+    return required <= MAX_VARIABLES;
 }
 
 bool Process::hasVariable(const std::string& varName) const {

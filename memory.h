@@ -157,7 +157,7 @@ public:
     // - Bounds check virtualAddress against process memory size; return ACCESS_VIOLATION if out of range.
     // - Ensure target page(s) are loaded via demand paging (handling page faults).
     // - Read 2-byte uint16_t from physicalMemory_ (uninitialized memory returns 0).
-    MemoryAccessResult readUint16(Process& process,
+    MemoryAccessResult readUint16(const Process& process,
                                   uint64_t virtualAddress,
                                   uint16_t& outValue,
                                   uint64_t currentTick);
@@ -195,13 +195,13 @@ private:
     // Same as ensurePageLoaded(), but assumes mutex_ is ALREADY locked.
     // We need this because readUint16/writeUint16 lock the mutex themselves,
     // and locking the same (non-recursive) mutex twice would freeze the program.
-    MemoryAccessResult ensurePageLoadedLocked(Process& process,
+    MemoryAccessResult ensurePageLoadedLocked(const Process& process,
                                               size_t pageNumber,
                                               uint64_t currentTick);
 
     // Turns a virtual byte address into an index inside physicalMemory_.
     // Handles the page fault (if any) on the way. Mutex must already be locked.
-    MemoryAccessResult translateAddress(Process& process,
+    MemoryAccessResult translateAddress(const Process& process,
                                         uint64_t virtualAddress,
                                         uint64_t currentTick,
                                         size_t& outPhysicalIndex);
@@ -218,7 +218,7 @@ private:
 
     // Load page from backing store (or zero-fill if first access) into frameIndex,
     // update PageTable and FrameInfo, and increment numPagedIn_.
-    bool loadPageIntoFrame(Process& process,
+    bool loadPageIntoFrame(const Process& process,
                            size_t pageNumber,
                            int frameIndex,
                            uint64_t currentTick);

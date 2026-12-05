@@ -426,8 +426,8 @@ size_t Config::getTotalFrames() const {
 
 bool Config::isPowerOfTwo(size_t value) { return value != 0 && (value & (value - 1)) == 0; }
 
-bool Config::isValidMemorySize(size_t value) {
-    return value >= MIN_MEMORY_BYTES && value <= MAX_MEMORY_BYTES && isPowerOfTwo(value);
+bool Config::isValidMemorySize(size_t value, size_t minimum) {
+    return value >= minimum && value <= MAX_MEMORY_BYTES && isPowerOfTwo(value);
 }
 
 Process::Process(int pid, std::string name, size_t memorySizeBytes, size_t pageSizeBytes,
@@ -483,6 +483,13 @@ void Process::setAssignedCoreId(int coreId) {
 size_t Process::getMemorySizeBytes() const { return memorySizeBytes_; }
 
 size_t Process::getPageSizeBytes() const { return pageSizeBytes_; }
+
+size_t Process::nextAdmissionPage() {
+    // Only the worker holding this process advances admission.
+    const size_t page = admissionPage_;
+    admissionPage_ = (page + 1) % numPages_;
+    return page;
+}
 
 size_t Process::getNumPages() const { return numPages_; }
 
@@ -632,7 +639,7 @@ bool Process::setVariable(const std::string& varName,
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = symbolTable_.find(varName);
         isNew = (it == symbolTable_.end());
-        if (isNew && symbolTable_.size() >= MAX_VARIABLES) {
+        if (isNew && symbolTable_.size() >= std::min<size_t>(MAX_VARIABLES, memorySizeBytes_ / VARIABLE_SIZE_BYTES)) {
             return false;
         }
         address = isNew ? static_cast<uint16_t>(symbolTable_.size() * VARIABLE_SIZE_BYTES)
@@ -748,7 +755,7 @@ bool Process::canDeclareVariables(const Instruction& instruction) const {
             ++required;
         }
     }
-    return required <= MAX_VARIABLES;
+    return required <= std::min<size_t>(MAX_VARIABLES, memorySizeBytes_ / VARIABLE_SIZE_BYTES);
 }
 
 bool Process::hasVariable(const std::string& varName) const {

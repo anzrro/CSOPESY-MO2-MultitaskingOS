@@ -132,6 +132,17 @@ void CPUWorker::workerLoop() {
             }
         }
 
+        if (proc->getState() == ProcessState::WAITING_FOR_MEMORY) {
+            // Stage one page per attempt. The request cannot be fully resident,
+            // so no instruction executes and this core accrues an idle tick.
+            memoryManager_.ensurePageLoaded(*proc, proc->nextAdmissionPage(),
+                                            scheduler_.getCurrentTick());
+            sleepForCycle();
+            scheduler_.recordIdleTick();
+            scheduler_.requeueProcess(proc);
+            continue;
+        }
+
         if (!proc->hasNextInstruction()) {
             scheduler_.onProcessCompleted(proc);
             continue;
@@ -601,7 +612,7 @@ std::shared_ptr<Process> Scheduler::registerAndEnqueueProcess(const std::string&
         errorMessage = "Process name cannot be empty.";
         return nullptr;
     }
-    if (!Config::isValidMemorySize(memorySizeBytes)) {
+    if (!Config::isValidMemorySize(memorySizeBytes, Config::MIN_CONFIG_MEMORY_BYTES)) {
         errorMessage = "invalid memory allocation";
         return nullptr;
     }
@@ -621,6 +632,10 @@ std::shared_ptr<Process> Scheduler::registerAndEnqueueProcess(const std::string&
     }
 
     memoryManager_.registerProcess(process);
+    // Requests larger than physical RAM remain in memory admission.
+    if (memorySizeBytes > config_.maxOverallMem) {
+        process->setState(ProcessState::WAITING_FOR_MEMORY);
+    }
 
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
@@ -685,7 +700,7 @@ std::vector<std::shared_ptr<Process>> Scheduler::getRunningProcesses() const {
         const ProcessState state = proc->getState();
         if (state == ProcessState::READY ||
             state == ProcessState::RUNNING ||
-            state == ProcessState::SLEEPING) {
+            state == ProcessState::SLEEPING || state == ProcessState::WAITING_FOR_MEMORY) {
             running.push_back(proc);
         }
     }
@@ -740,7 +755,7 @@ void Scheduler::waitForWorkOrCycle(uint32_t timeoutMs) {
                 continue;
             }
             const ProcessState state = proc->getState();
-            if (state == ProcessState::READY ||
+            if (state == ProcessState::READY || state == ProcessState::WAITING_FOR_MEMORY ||
                 (state == ProcessState::SLEEPING && proc->getSleepTicksRemaining() == 0)) {
                 return true;
             }
@@ -880,7 +895,10 @@ std::string Scheduler::formatProcessSmi() const {
     bool printedAny = false;
     for (const auto& proc : running) {
         const size_t residentBytes = memoryManager_.getProcessResidentMemoryBytes(proc->getPid());
-        if (residentBytes > 0) {
+        if (proc->getState() == ProcessState::WAITING_FOR_MEMORY) {
+            oss << proc->getName() << " " << residentBytes << "B (waiting for memory)\n";
+            printedAny = true;
+        } else if (residentBytes > 0) {
             oss << proc->getName() << " " << residentBytes << "B\n";
             printedAny = true;
         }

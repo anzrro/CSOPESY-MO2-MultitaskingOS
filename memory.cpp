@@ -406,7 +406,7 @@ MemoryAccessResult MemoryManager::ensureSymbolTableLoaded(Process& process, uint
         // The symbol table covers bytes 0 .. 63. Find which page(s) hold those bytes.
         size_t firstPage = static_cast<size_t>(Process::SYMBOL_TABLE_BASE_ADDRESS / memPerFrame_);
         size_t lastPage = static_cast<size_t>(
-            (Process::SYMBOL_TABLE_BASE_ADDRESS + Process::SYMBOL_TABLE_SIZE_BYTES - 1) / memPerFrame_);
+            (std::min<size_t>(process.getMemorySizeBytes(), Process::SYMBOL_TABLE_SIZE_BYTES) - 1) / memPerFrame_);
 
         for (size_t page = firstPage; page <= lastPage; ++page) {
             MemoryAccessResult result = ensurePageLoadedLocked(process, page, currentTick);

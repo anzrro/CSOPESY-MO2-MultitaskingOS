@@ -15,6 +15,7 @@ enum class SchedulerType {
 struct Config {
     static constexpr uint32_t MIN_CPU_COUNT = 1;
     static constexpr uint32_t MAX_CPU_COUNT = 128;
+    static constexpr size_t MIN_CONFIG_MEMORY_BYTES = 8;
     static constexpr size_t MIN_MEMORY_BYTES = 64;    // 2^6
     static constexpr size_t MAX_MEMORY_BYTES = 65536; // 2^16
 
@@ -27,7 +28,7 @@ struct Config {
     uint32_t maxIns = 2000;
     uint32_t delaysPerExec = 0;
 
-    // MO2 Parameters (all memory values in [2^6, 2^16] and power of 2)
+    // MO2 Parameters (memory sizes are powers of two)
     size_t maxOverallMem = 16384;
     size_t memPerFrame = 256;
     size_t minMemPerProc = 1024;
@@ -35,7 +36,7 @@ struct Config {
 
     size_t getTotalFrames() const;
     static bool isPowerOfTwo(size_t value);
-    static bool isValidMemorySize(size_t value);
+    static bool isValidMemorySize(size_t value, size_t minimum = MIN_MEMORY_BYTES);
 };
 
 enum class InstructionType {
@@ -124,7 +125,8 @@ enum class ProcessState {
     RUNNING,
     SLEEPING,
     FINISHED,
-    MEMORY_VIOLATION
+    MEMORY_VIOLATION,
+    WAITING_FOR_MEMORY
 };
 
 struct MemoryViolationInfo {
@@ -171,6 +173,7 @@ public:
     size_t getMemorySizeBytes() const;
     size_t getPageSizeBytes() const;
     size_t getNumPages() const;
+    size_t nextAdmissionPage();
 
     // Instruction execution progress
     size_t getCurrentInstructionIndex() const;
@@ -235,6 +238,7 @@ private:
     size_t memorySizeBytes_ = 0;
     size_t pageSizeBytes_ = 0;
     size_t numPages_ = 0;
+    size_t admissionPage_ = 0;
 
     std::vector<Instruction> instructions_;
     size_t currentInstructionIndex_ = 0;

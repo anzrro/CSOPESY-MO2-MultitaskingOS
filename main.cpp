@@ -203,18 +203,18 @@ bool validateConfig(const Config &config, std::string &errorMessage) {
     errorMessage = "max-overall-mem must be a power of 2 in range [64, 65536].";
     return false;
   }
-  if (!Config::isValidMemorySize(config.memPerFrame)) {
-    errorMessage = "mem-per-frame must be a power of 2 in range [64, 65536].";
+  if (!Config::isValidMemorySize(config.memPerFrame, Config::MIN_CONFIG_MEMORY_BYTES)) {
+    errorMessage = "mem-per-frame must be a power of 2 in range [8, 65536].";
     return false;
   }
-  if (!Config::isValidMemorySize(config.minMemPerProc)) {
+  if (!Config::isValidMemorySize(config.minMemPerProc, Config::MIN_CONFIG_MEMORY_BYTES)) {
     errorMessage =
-        "min-mem-per-proc must be a power of 2 in range [64, 65536].";
+        "min-mem-per-proc must be a power of 2 in range [8, 65536].";
     return false;
   }
-  if (!Config::isValidMemorySize(config.maxMemPerProc)) {
+  if (!Config::isValidMemorySize(config.maxMemPerProc, Config::MIN_CONFIG_MEMORY_BYTES)) {
     errorMessage =
-        "max-mem-per-proc must be a power of 2 in range [64, 65536].";
+        "max-mem-per-proc must be a power of 2 in range [8, 65536].";
     return false;
   }
   if (config.memPerFrame > config.maxOverallMem) {
@@ -270,6 +270,8 @@ bool loadConfigFromFile(const std::string &filePath, Config &outConfig,
           "Malformed config entry at line " + std::to_string(lineNumber) + ".";
       return false;
     }
+
+    if (key == "delay-per-exec") key = "delays-per-exec";
 
     if (!seenKeys.insert(key).second) {
       errorMessage = "Duplicate config key '" + key + "' at line " +
@@ -351,19 +353,19 @@ bool loadConfigFromFile(const std::string &filePath, Config &outConfig,
       parsed.maxOverallMem = static_cast<size_t>(numericVal);
     } else if (key == "mem-per-frame") {
       if (numericVal > std::numeric_limits<size_t>::max()) {
-        errorMessage = "mem-per-frame out of range [64, 65536].";
+        errorMessage = "mem-per-frame out of range [8, 65536].";
         return false;
       }
       parsed.memPerFrame = static_cast<size_t>(numericVal);
     } else if (key == "min-mem-per-proc") {
       if (numericVal > std::numeric_limits<size_t>::max()) {
-        errorMessage = "min-mem-per-proc out of range [64, 65536].";
+        errorMessage = "min-mem-per-proc out of range [8, 65536].";
         return false;
       }
       parsed.minMemPerProc = static_cast<size_t>(numericVal);
     } else if (key == "max-mem-per-proc") {
       if (numericVal > std::numeric_limits<size_t>::max()) {
-        errorMessage = "max-mem-per-proc out of range [64, 65536].";
+        errorMessage = "max-mem-per-proc out of range [8, 65536].";
         return false;
       }
       parsed.maxMemPerProc = static_cast<size_t>(numericVal);

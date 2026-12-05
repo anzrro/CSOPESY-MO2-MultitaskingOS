@@ -24,7 +24,7 @@ std::string formatCurrentTimestamp(const char* pattern) {
     return oss.str();
 }
 
-std::string formatHexAddress(uint32_t address) {
+std::string formatHexAddress(uint64_t address) {
     std::ostringstream oss;
     oss << "0x" << std::hex << address;
     return oss.str();
@@ -104,9 +104,32 @@ void CPUWorker::workerLoop() {
                 currentProcess_.reset();
             }
             busy_.store(false);
-            scheduler_.recordIdleTick();
-            scheduler_.waitForWorkOrCycle(kCycleDurationMs);
-            continue;
+
+            // Wait a full cycle interval before recording an idle tick so early wakeups
+            // (where another core takes the process) never inflate idle CPU ticks.
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(kCycleDurationMs);
+            while (running_.load()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    scheduler_.recordIdleTick();
+                    break;
+                }
+                const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now).count();
+                scheduler_.waitForWorkOrCycle(
+                    static_cast<uint32_t>(remainingMs > 0 ? remainingMs : 1));
+                if (!running_.load()) {
+                    break;
+                }
+                proc = scheduler_.popNextReadyProcess();
+                if (proc) {
+                    break;
+                }
+            }
+            if (!proc) {
+                continue;
+            }
         }
 
         if (!proc->hasNextInstruction()) {
@@ -125,19 +148,24 @@ void CPUWorker::workerLoop() {
 
         while (running_.load()) {
             const uint64_t currentTick = scheduler_.getCurrentTick();
-            const bool alive = executeOneCycle(proc, currentTick);
+            const ExecutionOutcome outcome = executeOneCycle(proc, currentTick);
 
-            if (!alive) {
+            // Hold the process on this core across the cycle sleep so CPU-Util / Core assignment
+            // stay accurate under RR (including quantum-cycles 1) and no other core can
+            // double-execute this process in the same millisecond.
+            sleepForCycle();
+
+            if (outcome == ExecutionOutcome::MEMORY_VIOLATION) {
                 {
                     std::lock_guard<std::mutex> lock(processMutex_);
                     currentProcess_.reset();
                 }
                 busy_.store(false);
-                sleepForCycle();
                 break;
             }
 
-            if (!proc->hasNextInstruction() &&
+            if (outcome != ExecutionOutcome::RETRY_MEMORY &&
+                !proc->hasNextInstruction() &&
                 proc->getState() != ProcessState::SLEEPING) {
                 scheduler_.onProcessCompleted(proc);
                 {
@@ -145,8 +173,28 @@ void CPUWorker::workerLoop() {
                     currentProcess_.reset();
                 }
                 busy_.store(false);
-                sleepForCycle();
                 break;
+            }
+
+            if (!running_.load()) {
+                break;
+            }
+
+            if (outcome == ExecutionOutcome::RETRY_MEMORY) {
+                if (config_.scheduler == SchedulerType::RR &&
+                    proc->getQuantumTicksUsed() >= config_.quantumCycles) {
+                    proc->resetQuantumTicksUsed();
+                    proc->setState(ProcessState::READY);
+                    proc->setAssignedCoreId(-1);
+                    scheduler_.requeueProcess(proc);
+                    {
+                        std::lock_guard<std::mutex> lock(processMutex_);
+                        currentProcess_.reset();
+                    }
+                    busy_.store(false);
+                    break;
+                }
+                continue;
             }
 
             if (proc->getState() == ProcessState::SLEEPING) {
@@ -158,7 +206,6 @@ void CPUWorker::workerLoop() {
                     currentProcess_.reset();
                 }
                 busy_.store(false);
-                sleepForCycle();
                 break;
             }
 
@@ -173,11 +220,8 @@ void CPUWorker::workerLoop() {
                     currentProcess_.reset();
                 }
                 busy_.store(false);
-                sleepForCycle();
                 break;
             }
-
-            sleepForCycle();
         }
 
         if (!running_.load()) {
@@ -199,7 +243,8 @@ void CPUWorker::workerLoop() {
     }
 }
 
-bool CPUWorker::executeOneCycle(const std::shared_ptr<Process>& process, uint64_t currentTick) {
+CPUWorker::ExecutionOutcome CPUWorker::executeOneCycle(const std::shared_ptr<Process>& process,
+                                                       uint64_t currentTick) {
     (void)currentTick;
     scheduler_.recordActiveTick();
     const uint64_t activeTick = scheduler_.getCurrentTick();
@@ -207,17 +252,23 @@ bool CPUWorker::executeOneCycle(const std::shared_ptr<Process>& process, uint64_
     if (process->getDelayTicksRemaining() > 0) {
         process->decrementDelayTick();
         process->incrementQuantumTicksUsed();
-        return true;
+        return ExecutionOutcome::COMPLETED;
     }
 
     if (!process->hasNextInstruction()) {
-        return true;
+        return ExecutionOutcome::COMPLETED;
     }
 
     const Instruction instruction = process->peekCurrentInstruction();
-    if (!executeInstruction(*process, instruction, activeTick)) {
+    const ExecutionOutcome outcome = executeInstruction(*process, instruction, activeTick);
+    if (outcome == ExecutionOutcome::MEMORY_VIOLATION) {
         scheduler_.onProcessMemoryViolation(process, instruction.memoryAddress);
-        return false;
+        return ExecutionOutcome::MEMORY_VIOLATION;
+    }
+    if (outcome == ExecutionOutcome::RETRY_MEMORY) {
+        // Do not advance instruction pointer; retry on the next cycle until a valid frame is obtained.
+        process->incrementQuantumTicksUsed();
+        return ExecutionOutcome::RETRY_MEMORY;
     }
 
     process->advanceInstruction();
@@ -229,27 +280,33 @@ bool CPUWorker::executeOneCycle(const std::shared_ptr<Process>& process, uint64_
         process->setDelayTicksRemaining(config_.delaysPerExec);
     }
 
-    return true;
+    return ExecutionOutcome::COMPLETED;
 }
 
-bool CPUWorker::executeInstruction(Process& process,
-                                   const Instruction& instruction,
-                                   uint64_t currentTick) {
+CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
+                                                          const Instruction& instruction,
+                                                          uint64_t currentTick) {
     switch (instruction.type) {
     case InstructionType::DECLARE: {
         MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
         if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-            return false;
+            return ExecutionOutcome::MEMORY_VIOLATION;
+        }
+        if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
+            return ExecutionOutcome::RETRY_MEMORY;
         }
         process.declareVariable(instruction.varName, instruction.literalValue);
-        return true;
+        return ExecutionOutcome::COMPLETED;
     }
 
     case InstructionType::ADD:
     case InstructionType::SUBTRACT: {
         MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
         if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-            return false;
+            return ExecutionOutcome::MEMORY_VIOLATION;
+        }
+        if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
+            return ExecutionOutcome::RETRY_MEMORY;
         }
 
         uint16_t lhs = 0;
@@ -261,7 +318,7 @@ bool CPUWorker::executeInstruction(Process& process,
 
         uint16_t rhs = 0;
         if (instruction.isArg2Literal) {
-            rhs = static_cast<uint16_t>(std::stoul(instruction.arg2));
+            rhs = instruction.literalValue2;
         } else {
             process.getOrDeclareVariable(instruction.arg2, rhs);
         }
@@ -271,7 +328,7 @@ bool CPUWorker::executeInstruction(Process& process,
             : (static_cast<int64_t>(lhs) - static_cast<int64_t>(rhs));
 
         process.setVariable(instruction.varName, Instruction::clampUint16(raw));
-        return true;
+        return ExecutionOutcome::COMPLETED;
     }
 
     case InstructionType::READ: {
@@ -279,21 +336,27 @@ bool CPUWorker::executeInstruction(Process& process,
         MemoryAccessResult res = memoryManager_.readUint16(
             process, instruction.memoryAddress, value, currentTick);
         if (res == MemoryAccessResult::ACCESS_VIOLATION) {
-            return false;
+            return ExecutionOutcome::MEMORY_VIOLATION;
+        }
+        if (res == MemoryAccessResult::OUT_OF_MEMORY) {
+            return ExecutionOutcome::RETRY_MEMORY;
         }
 
         MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
         if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-            return false;
+            return ExecutionOutcome::MEMORY_VIOLATION;
+        }
+        if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
+            return ExecutionOutcome::RETRY_MEMORY;
         }
 
         process.setVariable(instruction.varName, value);
-        return true;
+        return ExecutionOutcome::COMPLETED;
     }
 
     case InstructionType::WRITE: {
         if (!process.isValidMemoryAddress(instruction.memoryAddress, Process::VARIABLE_SIZE_BYTES)) {
-            return false;
+            return ExecutionOutcome::MEMORY_VIOLATION;
         }
 
         uint16_t value = 0;
@@ -302,36 +365,81 @@ bool CPUWorker::executeInstruction(Process& process,
         } else {
             MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
             if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-                return false;
+                return ExecutionOutcome::MEMORY_VIOLATION;
             }
-            process.getOrDeclareVariable(instruction.arg1, value);
+            if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
+                return ExecutionOutcome::RETRY_MEMORY;
+            }
+            // Read undeclared variables as 0 without consuming a symbol table slot.
+            process.getVariable(instruction.arg1, value);
         }
 
         MemoryAccessResult res = memoryManager_.writeUint16(
             process, instruction.memoryAddress, value, currentTick);
         if (res == MemoryAccessResult::ACCESS_VIOLATION) {
-            return false;
+            return ExecutionOutcome::MEMORY_VIOLATION;
         }
-        return true;
+        if (res == MemoryAccessResult::OUT_OF_MEMORY) {
+            return ExecutionOutcome::RETRY_MEMORY;
+        }
+        return ExecutionOutcome::COMPLETED;
     }
 
     case InstructionType::PRINT: {
-        std::string output = instruction.message;
-        if (!instruction.arg1.empty()) {
-            if (instruction.isArg1Literal) {
-                output += std::to_string(instruction.literalValue);
-            } else {
-                MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
-                if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-                    return false;
+        std::string output;
+        if (instruction.printParts.empty()) {
+            if (!instruction.message.empty() || !instruction.arg1.empty()) {
+                output = instruction.message;
+                if (!instruction.arg1.empty()) {
+                    if (instruction.isArg1Literal) {
+                        output += std::to_string(instruction.literalValue);
+                    } else {
+                        MemoryAccessResult symRes =
+                            memoryManager_.ensureSymbolTableLoaded(process, currentTick);
+                        if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
+                            return ExecutionOutcome::MEMORY_VIOLATION;
+                        }
+                        if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
+                            return ExecutionOutcome::RETRY_MEMORY;
+                        }
+                        uint16_t value = 0;
+                        process.getVariable(instruction.arg1, value);
+                        output += std::to_string(value);
+                    }
                 }
-                uint16_t value = 0;
-                process.getVariable(instruction.arg1, value);
-                output += std::to_string(value);
+            } else {
+                output = "Hello world from " + process.getName() + "!";
+            }
+        } else {
+            bool needsSymbolTable = false;
+            for (const auto& part : instruction.printParts) {
+                if (part.isVariable) {
+                    needsSymbolTable = true;
+                    break;
+                }
+            }
+            if (needsSymbolTable) {
+                MemoryAccessResult symRes =
+                    memoryManager_.ensureSymbolTableLoaded(process, currentTick);
+                if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
+                    return ExecutionOutcome::MEMORY_VIOLATION;
+                }
+                if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
+                    return ExecutionOutcome::RETRY_MEMORY;
+                }
+            }
+            for (const auto& part : instruction.printParts) {
+                if (part.isVariable) {
+                    uint16_t value = 0;
+                    process.getVariable(part.text, value);
+                    output += std::to_string(value);
+                } else {
+                    output += part.text;
+                }
             }
         }
         process.appendLog(formatCurrentTimestamp("%m/%d/%Y, %I:%M:%S %p"), coreId_, output);
-        return true;
+        return ExecutionOutcome::COMPLETED;
     }
 
     case InstructionType::SLEEP: {
@@ -339,14 +447,14 @@ bool CPUWorker::executeInstruction(Process& process,
             process.setSleepTicksRemaining(instruction.literalValue);
             process.setState(ProcessState::SLEEPING);
         }
-        return true;
+        return ExecutionOutcome::COMPLETED;
     }
 
     case InstructionType::FOR:
-        return true;
+        return ExecutionOutcome::COMPLETED;
     }
 
-    return true;
+    return ExecutionOutcome::COMPLETED;
 }
 
 Scheduler::Scheduler(MemoryManager& memoryManager)
@@ -373,9 +481,12 @@ void Scheduler::initialize(const Config& config) {
     }
 
     nextPid_.store(1);
-    idleCpuTicks_.store(0);
-    activeCpuTicks_.store(0);
-    totalCpuTicks_.store(0);
+    {
+        std::lock_guard<std::mutex> lock(tickStatsMutex_);
+        idleCpuTicks_ = 0;
+        activeCpuTicks_ = 0;
+        totalCpuTicks_ = 0;
+    }
     globalCycles_.store(0);
     batchProcessCounter_.store(1);
 
@@ -624,7 +735,7 @@ void Scheduler::onProcessCompleted(const std::shared_ptr<Process>& process) {
 }
 
 void Scheduler::onProcessMemoryViolation(const std::shared_ptr<Process>& process,
-                                         uint32_t faultingAddress) {
+                                         uint64_t faultingAddress) {
     if (process) {
         process->markMemoryViolation(faultingAddress, formatCurrentTimestamp("%H:%M:%S"));
         process->setAssignedCoreId(-1);
@@ -633,14 +744,24 @@ void Scheduler::onProcessMemoryViolation(const std::shared_ptr<Process>& process
 }
 
 void Scheduler::recordIdleTick() {
-    idleCpuTicks_.fetch_add(1);
-    const uint64_t newTotal = totalCpuTicks_.fetch_add(1) + 1;
+    uint64_t newTotal = 0;
+    {
+        std::lock_guard<std::mutex> lock(tickStatsMutex_);
+        ++idleCpuTicks_;
+        totalCpuTicks_ = idleCpuTicks_ + activeCpuTicks_;
+        newTotal = totalCpuTicks_;
+    }
     onTickAdvanced(newTotal);
 }
 
 void Scheduler::recordActiveTick() {
-    activeCpuTicks_.fetch_add(1);
-    const uint64_t newTotal = totalCpuTicks_.fetch_add(1) + 1;
+    uint64_t newTotal = 0;
+    {
+        std::lock_guard<std::mutex> lock(tickStatsMutex_);
+        ++activeCpuTicks_;
+        totalCpuTicks_ = idleCpuTicks_ + activeCpuTicks_;
+        newTotal = totalCpuTicks_;
+    }
     onTickAdvanced(newTotal);
 }
 
@@ -672,14 +793,18 @@ void Scheduler::wakeSleepingProcesses() {
 }
 
 uint64_t Scheduler::getCurrentTick() const {
-    return totalCpuTicks_.load();
+    std::lock_guard<std::mutex> lock(tickStatsMutex_);
+    return totalCpuTicks_;
 }
 
 CpuTickStats Scheduler::getCpuStats() const {
     CpuTickStats stats;
-    stats.idleCpuTicks = idleCpuTicks_.load();
-    stats.activeCpuTicks = activeCpuTicks_.load();
-    stats.totalCpuTicks = totalCpuTicks_.load();
+    {
+        std::lock_guard<std::mutex> lock(tickStatsMutex_);
+        stats.idleCpuTicks = idleCpuTicks_;
+        stats.activeCpuTicks = activeCpuTicks_;
+        stats.totalCpuTicks = idleCpuTicks_ + activeCpuTicks_;
+    }
     stats.totalCores = static_cast<int>(workers_.size());
     int active = 0;
     for (const auto& worker : workers_) {
@@ -718,13 +843,16 @@ std::string Scheduler::formatProcessSmi() const {
         << "Running processes and memory usage:\n"
         << "--------------------------------------------\n";
 
-    if (running.empty()) {
-        oss << "No running processes.\n";
-    } else {
-        for (const auto& proc : running) {
-            const size_t residentBytes = memoryManager_.getProcessResidentMemoryBytes(proc->getPid());
+    bool printedAny = false;
+    for (const auto& proc : running) {
+        const size_t residentBytes = memoryManager_.getProcessResidentMemoryBytes(proc->getPid());
+        if (residentBytes > 0) {
             oss << proc->getName() << " " << residentBytes << "B\n";
+            printedAny = true;
         }
+    }
+    if (!printedAny) {
+        oss << "No running processes.\n";
     }
 
     oss << "--------------------------------------------\n";

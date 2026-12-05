@@ -43,19 +43,115 @@ class Parser {
         return !s.empty() && (s[0] == '_' || std::isalpha(static_cast<unsigned char>(s[0])));
     }
     static bool parseNumber(const std::string& s, uint32_t& value) {
+        if (s.empty()) {
+            return false;
+        }
         auto parseResult = std::from_chars(s.data(), s.data() + s.size(), value);
         return parseResult.ec == std::errc{} && parseResult.ptr == s.data() + s.size();
     }
-    bool readOperand(std::string& arg, bool& literal) {
+    static bool parseClampedInteger(const std::string& s, uint16_t& outClamped) {
+        if (s.empty()) {
+            return false;
+        }
+        size_t idx = 0;
+        bool negative = false;
+        if (s[0] == '-') {
+            negative = true;
+            idx = 1;
+        }
+        if (idx >= s.size()) {
+            return false;
+        }
+        for (size_t i = idx; i < s.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(s[i]))) {
+                return false;
+            }
+        }
+        int64_t value = 0;
+        auto parseResult = std::from_chars(s.data(), s.data() + s.size(), value);
+        if (parseResult.ec == std::errc::result_out_of_range) {
+            outClamped = negative ? 0 : UINT16_MAX;
+            return true;
+        }
+        if (parseResult.ec != std::errc{} || parseResult.ptr != s.data() + s.size()) {
+            return false;
+        }
+        outClamped = Instruction::clampUint16(value);
+        return true;
+    }
+    bool readOperand(std::string& arg, bool& literal, uint16_t& outLiteralValue) {
+        skipSpaces();
+        size_t start = position;
+        if (position < text.size() && text[position] == '-') {
+            ++position;
+            while (position < text.size() &&
+                   (std::isalnum(static_cast<unsigned char>(text[position])) ||
+                    text[position] == '_')) {
+                ++position;
+            }
+            arg = text.substr(start, position - start);
+            uint16_t clamped = 0;
+            if (!parseClampedInteger(arg, clamped)) {
+                literal = false;
+                outLiteralValue = 0;
+                return false;
+            }
+            literal = true;
+            outLiteralValue = clamped;
+            arg = std::to_string(clamped);
+            return true;
+        }
+
         arg = readWord();
-        uint32_t value;
-        literal = parseNumber(arg, value) && value <= UINT16_MAX;
-        return literal || isVariableName(arg);
+        uint16_t clamped = 0;
+        if (parseClampedInteger(arg, clamped)) {
+            literal = true;
+            outLiteralValue = clamped;
+            arg = std::to_string(clamped);
+            return true;
+        }
+        literal = false;
+        outLiteralValue = 0;
+        return isVariableName(arg);
+    }
+    bool readQuotedString(std::string& out) {
+        if (!consume('"')) {
+            return false;
+        }
+        out.clear();
+        while (position < text.size() && text[position] != '"') {
+            if (text[position] == '\\' && ++position == text.size()) {
+                return false;
+            }
+            out += text[position++];
+        }
+        return consume('"');
+    }
+    bool readPrintPart(PrintPart& part) {
+        skipSpaces();
+        if (position < text.size() && text[position] == '"') {
+            part.isVariable = false;
+            return readQuotedString(part.text);
+        }
+        std::string arg;
+        bool isLit = false;
+        uint16_t litVal = 0;
+        if (!readOperand(arg, isLit, litVal)) {
+            return false;
+        }
+        if (isLit) {
+            part.isVariable = false;
+            part.text = std::to_string(litVal);
+        } else {
+            part.isVariable = true;
+            part.text = std::move(arg);
+        }
+        return true;
     }
     bool readInstruction(Instruction& instruction, unsigned depth) {
         skipSpaces();
         size_t start = position;
-        if (++count > Instruction::MAX_CUSTOM_INSTRUCTIONS) {
+        if (depth == 0 && ++count > Instruction::MAX_CUSTOM_INSTRUCTIONS) {
             return false;
         }
         auto command = readWord();
@@ -65,38 +161,46 @@ class Parser {
             if (!consume('(')) {
                 return false;
             }
-            if (consume('"')) {
-                while (position < text.size() && text[position] != '"') {
-                    if (text[position] == '\\' && ++position == text.size()) {
+            skipSpaces();
+            if (!consume(')')) {
+                do {
+                    PrintPart part;
+                    if (!readPrintPart(part)) {
                         return false;
                     }
-                    instruction.message += text[position++];
-                }
-                if (!consume('"')) {
+                    instruction.printParts.push_back(std::move(part));
+                } while (consume('+'));
+                if (!consume(')')) {
                     return false;
                 }
-                if (consume('+') && !readOperand(instruction.arg1, instruction.isArg1Literal)) {
-                    return false;
-                }
-            } else if (!readOperand(instruction.arg1, instruction.isArg1Literal)) {
-                return false;
             }
-            if (!consume(')')) {
-                return false;
+            if (instruction.printParts.size() == 1 && !instruction.printParts[0].isVariable) {
+                instruction.message = instruction.printParts[0].text;
+            } else if (instruction.printParts.size() == 1 && instruction.printParts[0].isVariable) {
+                instruction.arg1 = instruction.printParts[0].text;
+            } else if (instruction.printParts.size() == 2 &&
+                       !instruction.printParts[0].isVariable &&
+                       instruction.printParts[1].isVariable) {
+                instruction.message = instruction.printParts[0].text;
+                instruction.arg1 = instruction.printParts[1].text;
             }
         } else if (command == "FOR") {
             instruction.type = InstructionType::FOR;
             if (depth >= 3 || !consume('(') || !consume('[')) {
                 return false;
             }
-            // read the loop body before its repeat count
+            // read the loop body before its repeat count (allowing optional trailing ';')
             do {
                 Instruction child;
                 if (!readInstruction(child, depth + 1)) {
                     return false;
                 }
                 instruction.nestedInstructions.push_back(std::move(child));
-            } while (consume(';') || consume(','));
+                if (!(consume(';') || consume(','))) {
+                    break;
+                }
+                skipSpaces();
+            } while (position < text.size() && text[position] != ']');
             if (!consume(']') || !consume(',') || !parseNumber(readWord(), instruction.repeatCount) ||
                 !consume(')')) {
                 return false;
@@ -107,15 +211,21 @@ class Parser {
             if (command == "WRITE") {
                 instruction.type = InstructionType::WRITE;
                 if (!Instruction::parseHexAddress(readWord(), instruction.memoryAddress) ||
-                    !separator() || !readOperand(instruction.arg1, instruction.isArg1Literal)) {
+                    !separator() ||
+                    !readOperand(instruction.arg1, instruction.isArg1Literal,
+                                 instruction.literalValue)) {
                     return false;
                 }
             } else if (command == "SLEEP") {
                 instruction.type = InstructionType::SLEEP;
-                if (!readOperand(instruction.arg1, instruction.isArg1Literal) ||
-                    !instruction.isArg1Literal || std::stoul(instruction.arg1) > UINT8_MAX) {
+                std::string ticksWord = readWord();
+                uint32_t ticks = 0;
+                if (!parseNumber(ticksWord, ticks) || ticks > UINT8_MAX) {
                     return false;
                 }
+                instruction.arg1 = std::move(ticksWord);
+                instruction.isArg1Literal = true;
+                instruction.literalValue = static_cast<uint16_t>(ticks);
             } else {
                 instruction.varName = readWord();
                 if (!isVariableName(instruction.varName) || !separator()) {
@@ -127,7 +237,8 @@ class Parser {
                         return false;
                     }
                 } else {
-                    if (!readOperand(instruction.arg1, instruction.isArg1Literal)) {
+                    if (!readOperand(instruction.arg1, instruction.isArg1Literal,
+                                     instruction.literalValue)) {
                         return false;
                     }
                     if (command == "DECLARE") {
@@ -141,7 +252,9 @@ class Parser {
                         }
                         instruction.type =
                             command == "ADD" ? InstructionType::ADD : InstructionType::SUBTRACT;
-                        if (!separator() || !readOperand(instruction.arg2, instruction.isArg2Literal)) {
+                        if (!separator() ||
+                            !readOperand(instruction.arg2, instruction.isArg2Literal,
+                                         instruction.literalValue2)) {
                             return false;
                         }
                     }
@@ -150,9 +263,6 @@ class Parser {
             if (hasParentheses && !consume(')')) {
                 return false;
             }
-        }
-        if (instruction.isArg1Literal) {
-            instruction.literalValue = static_cast<uint16_t>(std::stoul(instruction.arg1));
         }
         instruction.rawText = text.substr(start, position - start);
         return true;
@@ -249,12 +359,11 @@ bool Instruction::parseSingleInstruction(const std::string& text, Instruction& o
     return true;
 }
 
-bool Instruction::parseHexAddress(const std::string& s, uint32_t& address) {
-    // TODO: Validate "0x"/"0X" prefix and parse hexadecimal digits safely.
+bool Instruction::parseHexAddress(const std::string& s, uint64_t& address) {
     if (s.size() < 3 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) {
         return false;
     }
-    uint32_t value;
+    uint64_t value = 0;
     auto parseResult = std::from_chars(s.data() + 2, s.data() + s.size(), value, 16);
     if (parseResult.ec != std::errc{} || parseResult.ptr != s.data() + s.size()) {
         return false;
@@ -443,8 +552,7 @@ void Process::advanceInstruction() {
 
 bool Process::isFinished() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return state_ == ProcessState::MEMORY_VIOLATION || state_ == ProcessState::FINISHED ||
-           currentInstructionIndex_ >= instructions_.size();
+    return state_ == ProcessState::FINISHED;
 }
 
 uint32_t Process::getSleepTicksRemaining() const {
@@ -554,12 +662,11 @@ size_t Process::getSymbolTableBytesUsed() const {
     return symbolTable_.size() * VARIABLE_SIZE_BYTES;
 }
 
-bool Process::isValidMemoryAddress(uint32_t address, size_t accessBytes) const {
-    // TODO: Check for integer overflow and verify address + accessBytes <= memorySizeBytes_.
+bool Process::isValidMemoryAddress(uint64_t address, size_t accessBytes) const {
     return address < memorySizeBytes_ && accessBytes <= memorySizeBytes_ - address;
 }
 
-void Process::markMemoryViolation(uint32_t faultingAddress, const std::string& timestamp) {
+void Process::markMemoryViolation(uint64_t faultingAddress, const std::string& timestamp) {
     std::lock_guard<std::mutex> lock(mutex_);
     state_ = ProcessState::MEMORY_VIOLATION;
     violationInfo_.occurred = true;

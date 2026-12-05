@@ -57,18 +57,24 @@ public:
     // Create/truncate backing store text file ("csopesy-backing-store.txt") on initialization.
     bool initialize(const std::string& filePath = DEFAULT_FILENAME);
 
-    // Persist evicted page bytes for (pid, pageNumber) into the text backing store file
-    // in a human-readable format accessible at any time.
-    bool writePage(int pid, size_t pageNumber, const std::vector<uint8_t>& pageData);
+    // Persist evicted page bytes for (pid, pageNumber) into the in-memory cache and backing store file.
+    // Pass syncToDisk = false when called under MemoryManager::mutex_, then call flushToDisk() after unlocking.
+    bool writePage(int pid,
+                   size_t pageNumber,
+                   const std::vector<uint8_t>& pageData,
+                   bool syncToDisk = true);
 
-    // Load page bytes for (pid, pageNumber) from the backing store file.
+    // Load page bytes for (pid, pageNumber) in O(1) from the in-memory backing store cache.
     bool readPage(int pid, size_t pageNumber, std::vector<uint8_t>& outPageData);
 
     // Check whether (pid, pageNumber) currently exists in the backing store.
     bool hasPage(int pid, size_t pageNumber) const;
 
     // Remove all stored pages belonging to a finished/terminated process.
-    void removeProcessPages(int pid);
+    void removeProcessPages(int pid, bool syncToDisk = true);
+
+    // Flush dirty backing-store state to csopesy-backing-store.txt safely without holding MemoryManager::mutex_.
+    bool flushToDisk();
 
     // Reset/clear backing store contents and file.
     void clear();
@@ -79,16 +85,21 @@ private:
     // One saved page is identified by (process id, page number).
     using PageKey = std::pair<int, size_t>;
 
+    struct PageKeyHash {
+        size_t operator()(const PageKey& key) const noexcept {
+            const size_t h1 = std::hash<int>{}(key.first);
+            const size_t h2 = std::hash<size_t>{}(key.second);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
     std::string filePath_ = DEFAULT_FILENAME;
     mutable std::mutex mutex_;
+    mutable std::mutex ioMutex_;
 
-    // A quick "table of contents" so hasPage() does not need to open the file.
-    std::set<PageKey> index_;
-
-    // Helpers that read/write the WHOLE text file. They do not lock the mutex,
-    // because the public functions above already locked it before calling them.
-    bool loadAllRecords(std::map<PageKey, std::string>& records) const;
-    bool saveAllRecords(const std::map<PageKey, std::string>& records) const;
+    // In-memory cache of evicted pages for O(1) readPage() and resilience against transient file locks.
+    std::unordered_map<PageKey, std::vector<uint8_t>, PageKeyHash> cache_;
+    bool diskDirty_ = false;
 };
 
 struct FrameInfo {
@@ -147,7 +158,7 @@ public:
     // - Ensure target page(s) are loaded via demand paging (handling page faults).
     // - Read 2-byte uint16_t from physicalMemory_ (uninitialized memory returns 0).
     MemoryAccessResult readUint16(Process& process,
-                                  uint32_t virtualAddress,
+                                  uint64_t virtualAddress,
                                   uint16_t& outValue,
                                   uint64_t currentTick);
 
@@ -156,7 +167,7 @@ public:
     // - Ensure target page(s) are loaded via demand paging (handling page faults).
     // - Write 2-byte uint16_t into physicalMemory_ and mark page dirty.
     MemoryAccessResult writeUint16(Process& process,
-                                   uint32_t virtualAddress,
+                                   uint64_t virtualAddress,
                                    uint16_t value,
                                    uint64_t currentTick);
 
@@ -191,7 +202,7 @@ private:
     // Turns a virtual byte address into an index inside physicalMemory_.
     // Handles the page fault (if any) on the way. Mutex must already be locked.
     MemoryAccessResult translateAddress(Process& process,
-                                        uint32_t virtualAddress,
+                                        uint64_t virtualAddress,
                                         uint64_t currentTick,
                                         size_t& outPhysicalIndex);
 

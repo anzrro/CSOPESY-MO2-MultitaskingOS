@@ -144,7 +144,7 @@ bool isTrailingQuoteEscaped(const std::string &text) {
   return (backslashes % 2) == 1;
 }
 
-std::string formatHexAddress(uint32_t address) {
+std::string formatHexAddress(uint64_t address) {
   std::ostringstream oss;
   oss << "0x" << std::hex << address;
   return oss.str();
@@ -655,26 +655,6 @@ ParsedCommand parseMainMenuCommand(const std::string &input) {
         cmd.hasMemorySize = false;
         cmd.processMemorySize = 0;
       }
-      return cmd;
-    }
-
-    if (flag == "-c") {
-      if (tokens.size() != 5 || tokens[2].text.empty() ||
-          !tokens[4].wasQuoted) {
-        cmd.errorMessage = "invalid command";
-        return cmd;
-      }
-      cmd.type = CommandType::SCREEN_CUSTOM;
-      cmd.processName = tokens[2].text;
-      size_t memSize = 0;
-      if (parseStrictSizeT(tokens[3].text, memSize)) {
-        cmd.hasMemorySize = true;
-        cmd.processMemorySize = memSize;
-      } else {
-        cmd.hasMemorySize = false;
-        cmd.processMemorySize = 0;
-      }
-      cmd.customInstructionsRaw = tokens[4].text;
       return cmd;
     }
 

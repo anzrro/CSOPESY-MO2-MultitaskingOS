@@ -45,6 +45,12 @@ public:
     std::shared_ptr<Process> getCurrentProcess() const;
 
 private:
+    enum class ExecutionOutcome {
+        COMPLETED,
+        MEMORY_VIOLATION,
+        RETRY_MEMORY
+    };
+
     int coreId_ = 0;
     Scheduler& scheduler_;
     MemoryManager& memoryManager_;
@@ -59,8 +65,8 @@ private:
     std::condition_variable stopCv_;
 
     void workerLoop();
-    bool executeOneCycle(const std::shared_ptr<Process>& process, uint64_t currentTick);
-    bool executeInstruction(Process& process, const Instruction& instruction, uint64_t currentTick);
+    ExecutionOutcome executeOneCycle(const std::shared_ptr<Process>& process, uint64_t currentTick);
+    ExecutionOutcome executeInstruction(Process& process, const Instruction& instruction, uint64_t currentTick);
     void sleepForCycle();
 };
 
@@ -100,7 +106,7 @@ public:
     void waitForWorkOrCycle(uint32_t timeoutMs);
     void requeueProcess(const std::shared_ptr<Process>& process);
     void onProcessCompleted(const std::shared_ptr<Process>& process);
-    void onProcessMemoryViolation(const std::shared_ptr<Process>& process, uint32_t faultingAddress);
+    void onProcessMemoryViolation(const std::shared_ptr<Process>& process, uint64_t faultingAddress);
 
     void recordIdleTick();
     void recordActiveTick();
@@ -130,15 +136,16 @@ private:
     std::atomic<bool> batchRunning_{false};
     std::thread batchThread_;
 
-    std::atomic<uint64_t> idleCpuTicks_{0};
-    std::atomic<uint64_t> activeCpuTicks_{0};
-    std::atomic<uint64_t> totalCpuTicks_{0};
+    uint64_t idleCpuTicks_ = 0;
+    uint64_t activeCpuTicks_ = 0;
+    uint64_t totalCpuTicks_ = 0;
     std::atomic<uint64_t> globalCycles_{0};
     std::atomic<uint64_t> batchProcessCounter_{1};
 
     mutable std::mutex queueMutex_;
     mutable std::mutex registryMutex_;
     mutable std::mutex batchMutex_;
+    mutable std::mutex tickStatsMutex_;
     std::condition_variable queueCv_;
     std::condition_variable batchCv_;
 

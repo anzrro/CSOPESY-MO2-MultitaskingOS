@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -21,29 +22,6 @@ std::string bytesToHex(const std::vector<uint8_t>& bytes) {
         text.push_back(digits[b & 0x0F]); // the "right" hex digit
     }
     return text;
-}
-
-// Turns one hex character ('0'-'9', 'A'-'F', 'a'-'f') into its number (0-15).
-// Returns -1 if the character is not a hex digit.
-int hexDigitValue(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return -1;
-}
-
-// The opposite of bytesToHex(): "0AFF" becomes bytes {10, 255}.
-std::vector<uint8_t> hexToBytes(const std::string& text) {
-    std::vector<uint8_t> bytes;
-    for (size_t i = 0; i + 1 < text.size(); i += 2) {
-        int high = hexDigitValue(text[i]);
-        int low = hexDigitValue(text[i + 1]);
-        if (high < 0 || low < 0) {
-            break; // garbage in the file, stop reading
-        }
-        bytes.push_back(static_cast<uint8_t>(high * 16 + low));
-    }
-    return bytes;
 }
 
 // Page 0 always holds the 64-byte symbol table (it starts at address 0),
@@ -147,138 +125,150 @@ void PageTable::clear() {
 }
 
 // ---------------------------------------------------------------------------
-// BackingStore  (the "hard disk" of our emulator, saved as a text file)
+// BackingStore  (in-memory cache + human-readable csopesy-backing-store.txt)
 //
-// File format (one record = 2 lines), same idea as the Week 9-11 lecture:
+// File format (one record = 2 lines):
 //   [PID: 1][PAGE: 0][TYPE: SYMBOL_TABLE]
 //   00000A0005...   <- the page's bytes written as hex
 // ---------------------------------------------------------------------------
 
-// Reads the whole text file and fills `records` with every saved page.
-bool BackingStore::loadAllRecords(std::map<PageKey, std::string>& records) const {
-    records.clear();
-    std::ifstream file(filePath_);
-    if (!file.is_open()) {
-        return true; // no file yet just means "nothing saved yet"
-    }
-
-    std::string headerLine;
-    std::string dataLine;
-    while (std::getline(file, headerLine)) {
-        if (headerLine.empty()) {
-            continue; // skip blank lines
-        }
-        int pid = 0;
-        unsigned long long page = 0;
-        // Pull the PID and PAGE numbers out of the header line.
-        if (std::sscanf(headerLine.c_str(), "[PID: %d][PAGE: %llu]", &pid, &page) != 2) {
-            continue; // not a header line, ignore it
-        }
-        if (!std::getline(file, dataLine)) {
-            break;
-        }
-        records[PageKey(pid, static_cast<size_t>(page))] = dataLine;
-    }
-    return true;
-}
-
-// Overwrites the text file with every page in `records`.
-bool BackingStore::saveAllRecords(const std::map<PageKey, std::string>& records) const {
-    std::ofstream file(filePath_, std::ios::trunc);
-    if (!file.is_open()) {
-        return false;
-    }
-    for (const auto& record : records) {
-        file << "[PID: " << record.first.first
-             << "][PAGE: " << record.first.second
-             << "][TYPE: " << pageTypeLabel(record.first.second) << "]\n"
-             << record.second << "\n";
-    }
-    return static_cast<bool>(file);
-}
-
 bool BackingStore::initialize(const std::string& filePath) {
-    // Start fresh: remember the file name and create/empty the file.
-    std::lock_guard<std::mutex> lock(mutex_);
-    filePath_ = filePath;
-    index_.clear();
-    std::ofstream file(filePath_, std::ios::trunc);
+    // Start fresh: remember the file name, clear cache, and create/empty the file.
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        filePath_ = filePath;
+        cache_.clear();
+        diskDirty_ = false;
+    }
+    std::ofstream file(filePath, std::ios::trunc);
     return file.is_open();
 }
 
-bool BackingStore::writePage(int pid, size_t pageNumber, const std::vector<uint8_t>& pageData) {
-    // Save one page. If (pid, pageNumber) was saved before, it gets replaced.
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::map<PageKey, std::string> records;
-    loadAllRecords(records);
-    records[PageKey(pid, pageNumber)] = bytesToHex(pageData);
-    if (!saveAllRecords(records)) {
-        return false;
+bool BackingStore::writePage(int pid,
+                             size_t pageNumber,
+                             const std::vector<uint8_t>& pageData,
+                             bool syncToDisk) {
+    // Save page in O(1) memory cache so reads never stall on disk and data is never lost.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cache_[PageKey(pid, pageNumber)] = pageData;
+        diskDirty_ = true;
     }
-    index_.insert(PageKey(pid, pageNumber));
+    if (syncToDisk) {
+        return flushToDisk();
+    }
     return true;
 }
 
 bool BackingStore::readPage(int pid, size_t pageNumber, std::vector<uint8_t>& outPageData) {
-    // Find the page in the file and turn its hex text back into bytes.
+    // O(1) lookup from the in-memory backing store cache (no disk re-parse needed).
     std::lock_guard<std::mutex> lock(mutex_);
-    outPageData.clear();
-    std::map<PageKey, std::string> records;
-    loadAllRecords(records);
-    auto found = records.find(PageKey(pid, pageNumber));
-    if (found == records.end()) {
+    auto found = cache_.find(PageKey(pid, pageNumber));
+    if (found == cache_.end()) {
+        outPageData.clear();
         return false;
     }
-    outPageData = hexToBytes(found->second);
+    outPageData = found->second;
     return true;
 }
 
 bool BackingStore::hasPage(int pid, size_t pageNumber) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return index_.count(PageKey(pid, pageNumber)) > 0;
+    return cache_.find(PageKey(pid, pageNumber)) != cache_.end();
 }
 
-void BackingStore::removeProcessPages(int pid) {
-    // Called when a process finishes: throw away all of its saved pages.
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    // Quick exit: if this process never had anything saved, don't touch the file.
-    bool hasAny = false;
-    for (const auto& key : index_) {
-        if (key.first == pid) {
-            hasAny = true;
-            break;
+void BackingStore::removeProcessPages(int pid, bool syncToDisk) {
+    bool removedAny = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = cache_.begin(); it != cache_.end();) {
+            if (it->first.first == pid) {
+                it = cache_.erase(it);
+                removedAny = true;
+            } else {
+                ++it;
+            }
+        }
+        if (removedAny) {
+            diskDirty_ = true;
         }
     }
-    if (!hasAny) {
-        return;
+    if (syncToDisk && removedAny) {
+        flushToDisk();
+    }
+}
+
+bool BackingStore::flushToDisk() {
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
+
+    std::string targetPath;
+    std::vector<std::pair<PageKey, std::vector<uint8_t>>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!diskDirty_) {
+            return true;
+        }
+        targetPath = filePath_;
+        snapshot.reserve(cache_.size());
+        for (const auto& entry : cache_) {
+            snapshot.emplace_back(entry.first, entry.second);
+        }
+        diskDirty_ = false;
     }
 
-    std::map<PageKey, std::string> records;
-    loadAllRecords(records);
-    for (auto it = records.begin(); it != records.end();) {
-        if (it->first.first == pid) {
-            it = records.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    saveAllRecords(records);
+    std::sort(snapshot.begin(), snapshot.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    for (auto it = index_.begin(); it != index_.end();) {
-        if (it->first == pid) {
-            it = index_.erase(it);
-        } else {
-            ++it;
+    auto writeAll = [&snapshot](const std::string& path) -> bool {
+        std::ofstream file(path, std::ios::trunc);
+        if (!file.is_open()) {
+            return false;
         }
+        for (const auto& record : snapshot) {
+            file << "[PID: " << record.first.first
+                 << "][PAGE: " << record.first.second
+                 << "][TYPE: " << pageTypeLabel(record.first.second) << "]\n"
+                 << bytesToHex(record.second) << "\n";
+        }
+        file.flush();
+        return static_cast<bool>(file);
+    };
+
+    const std::string tmpPath = targetPath + ".tmp";
+    if (writeAll(tmpPath)) {
+        std::error_code ec;
+        std::filesystem::rename(tmpPath, targetPath, ec);
+        if (!ec) {
+            return true;
+        }
+        // Fallback if Windows transiently locked targetPath while open in an editor.
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
     }
+
+    if (writeAll(targetPath)) {
+        return true;
+    }
+
+    // Keep diskDirty_ set so a subsequent flush retries without ever losing cached pages.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        diskDirty_ = true;
+    }
+    return false;
 }
 
 void BackingStore::clear() {
-    // Wipe everything: the file becomes empty and the table of contents too.
-    std::lock_guard<std::mutex> lock(mutex_);
-    index_.clear();
-    std::ofstream file(filePath_, std::ios::trunc);
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
+    std::string targetPath;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cache_.clear();
+        diskDirty_ = false;
+        targetPath = filePath_;
+    }
+    std::ofstream file(targetPath, std::ios::trunc);
 }
 
 const std::string& BackingStore::getFilePath() const {
@@ -327,31 +317,41 @@ void MemoryManager::registerProcess(const std::shared_ptr<Process>& process) {
 
 void MemoryManager::releaseProcess(int pid) {
     // The process is done (or crashed): give back everything it was using.
-    std::lock_guard<std::mutex> lock(mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
 
-    // 1) Free every frame owned by this process.
-    for (auto& frame : frames_) {
-        if (frame.occupied && frame.ownerPid == pid) {
-            frame = FrameInfo{};
+        // 1) Free every frame owned by this process.
+        for (auto& frame : frames_) {
+            if (frame.occupied && frame.ownerPid == pid) {
+                frame = FrameInfo{};
+            }
         }
+
+        // 2) Remove the freed frames from the FIFO line.
+        fifoQueue_.erase(
+            std::remove_if(fifoQueue_.begin(), fifoQueue_.end(),
+                           [this](int frameIndex) { return !frames_[frameIndex].occupied; }),
+            fifoQueue_.end());
+
+        // 3) Forget the page table and delete its pages from the backing store cache.
+        pageTables_.erase(pid);
+        backingStore_.removeProcessPages(pid, false);
     }
 
-    // 2) Remove the freed frames from the FIFO line.
-    fifoQueue_.erase(
-        std::remove_if(fifoQueue_.begin(), fifoQueue_.end(),
-                       [this](int frameIndex) { return !frames_[frameIndex].occupied; }),
-        fifoQueue_.end());
-
-    // 3) Forget the page table and delete its pages from the backing store file.
-    pageTables_.erase(pid);
-    backingStore_.removeProcessPages(pid);
+    // Flush backing store file outside MemoryManager::mutex_ to avoid blocking other workers/CLI.
+    backingStore_.flushToDisk();
 }
 
 MemoryAccessResult MemoryManager::ensurePageLoaded(Process& process,
                                                    size_t pageNumber,
                                                    uint64_t currentTick) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return ensurePageLoadedLocked(process, pageNumber, currentTick);
+    MemoryAccessResult result = MemoryAccessResult::SUCCESS;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        result = ensurePageLoadedLocked(process, pageNumber, currentTick);
+    }
+    backingStore_.flushToDisk();
+    return result;
 }
 
 // Steps (same as the lecture's page-fault procedure):
@@ -396,39 +396,44 @@ MemoryAccessResult MemoryManager::ensurePageLoadedLocked(Process& process,
 }
 
 MemoryAccessResult MemoryManager::ensureSymbolTableLoaded(Process& process, uint64_t currentTick) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (memPerFrame_ == 0) {
-        return MemoryAccessResult::OUT_OF_MEMORY;
-    }
-
-    // The symbol table covers bytes 0 .. 63. Find which page(s) hold those bytes.
-    size_t firstPage = Process::SYMBOL_TABLE_BASE_ADDRESS / memPerFrame_;
-    size_t lastPage = (Process::SYMBOL_TABLE_BASE_ADDRESS + Process::SYMBOL_TABLE_SIZE_BYTES - 1) / memPerFrame_;
-
     MemoryAccessResult overall = MemoryAccessResult::SUCCESS;
-    for (size_t page = firstPage; page <= lastPage; ++page) {
-        MemoryAccessResult result = ensurePageLoadedLocked(process, page, currentTick);
-        if (result == MemoryAccessResult::PAGE_FAULT_RESOLVED) {
-            overall = result;
-        } else if (result != MemoryAccessResult::SUCCESS) {
-            return result;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (memPerFrame_ == 0) {
+            return MemoryAccessResult::OUT_OF_MEMORY;
+        }
+
+        // The symbol table covers bytes 0 .. 63. Find which page(s) hold those bytes.
+        size_t firstPage = static_cast<size_t>(Process::SYMBOL_TABLE_BASE_ADDRESS / memPerFrame_);
+        size_t lastPage = static_cast<size_t>(
+            (Process::SYMBOL_TABLE_BASE_ADDRESS + Process::SYMBOL_TABLE_SIZE_BYTES - 1) / memPerFrame_);
+
+        for (size_t page = firstPage; page <= lastPage; ++page) {
+            MemoryAccessResult result = ensurePageLoadedLocked(process, page, currentTick);
+            if (result == MemoryAccessResult::PAGE_FAULT_RESOLVED) {
+                overall = result;
+            } else if (result != MemoryAccessResult::SUCCESS) {
+                overall = result;
+                break;
+            }
         }
     }
+    backingStore_.flushToDisk();
     return overall;
 }
 
 // Converts a virtual address (like 0x500) into a real index in physicalMemory_.
 // A page fault is handled automatically if the page isn't in RAM yet.
 MemoryAccessResult MemoryManager::translateAddress(Process& process,
-                                                   uint32_t virtualAddress,
+                                                   uint64_t virtualAddress,
                                                    uint64_t currentTick,
                                                    size_t& outPhysicalIndex) {
     if (memPerFrame_ == 0) {
         return MemoryAccessResult::OUT_OF_MEMORY;
     }
 
-    size_t pageNumber = virtualAddress / memPerFrame_; // which page?
-    size_t offset = virtualAddress % memPerFrame_;     // which byte inside that page?
+    size_t pageNumber = static_cast<size_t>(virtualAddress / memPerFrame_); // which page?
+    size_t offset = static_cast<size_t>(virtualAddress % memPerFrame_);     // which byte inside that page?
 
     MemoryAccessResult result = ensurePageLoadedLocked(process, pageNumber, currentTick);
     if (result != MemoryAccessResult::SUCCESS &&
@@ -445,65 +450,78 @@ MemoryAccessResult MemoryManager::translateAddress(Process& process,
 }
 
 MemoryAccessResult MemoryManager::readUint16(Process& process,
-                                             uint32_t virtualAddress,
+                                             uint64_t virtualAddress,
                                              uint16_t& outValue,
                                              uint64_t currentTick) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    outValue = 0;
-
-    // Is the address inside the process's own memory?
-    if (!process.isValidMemoryAddress(virtualAddress, Process::VARIABLE_SIZE_BYTES)) {
-        return MemoryAccessResult::ACCESS_VIOLATION;
-    }
-
-    // A uint16 is 2 bytes. We read them one at a time, because the two bytes
-    // could (rarely) sit in two different pages.
     MemoryAccessResult overall = MemoryAccessResult::SUCCESS;
-    uint8_t bytes[2] = {0, 0};
-    for (uint32_t i = 0; i < 2; ++i) {
-        size_t physicalIndex = 0;
-        MemoryAccessResult result = translateAddress(process, virtualAddress + i, currentTick, physicalIndex);
-        if (result == MemoryAccessResult::PAGE_FAULT_RESOLVED) {
-            overall = result;
-        } else if (result != MemoryAccessResult::SUCCESS) {
-            return result;
-        }
-        bytes[i] = physicalMemory_[physicalIndex]; // never-written memory is 0
-    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        outValue = 0;
 
-    // Low byte first, high byte second ("little-endian").
-    outValue = static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
+        // Is the address inside the process's own memory?
+        if (!process.isValidMemoryAddress(virtualAddress, Process::VARIABLE_SIZE_BYTES)) {
+            return MemoryAccessResult::ACCESS_VIOLATION;
+        }
+
+        // A uint16 is 2 bytes. We read them one at a time, because the two bytes
+        // could (rarely) sit in two different pages.
+        uint8_t bytes[2] = {0, 0};
+        for (uint64_t i = 0; i < 2; ++i) {
+            size_t physicalIndex = 0;
+            MemoryAccessResult result =
+                translateAddress(process, virtualAddress + i, currentTick, physicalIndex);
+            if (result == MemoryAccessResult::PAGE_FAULT_RESOLVED) {
+                overall = result;
+            } else if (result != MemoryAccessResult::SUCCESS) {
+                overall = result;
+                break;
+            }
+            bytes[i] = physicalMemory_[physicalIndex]; // never-written memory is 0
+        }
+
+        if (overall == MemoryAccessResult::SUCCESS ||
+            overall == MemoryAccessResult::PAGE_FAULT_RESOLVED) {
+            // Low byte first, high byte second ("little-endian").
+            outValue = static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
+        }
+    }
+    backingStore_.flushToDisk();
     return overall;
 }
 
 MemoryAccessResult MemoryManager::writeUint16(Process& process,
-                                              uint32_t virtualAddress,
+                                              uint64_t virtualAddress,
                                               uint16_t value,
                                               uint64_t currentTick) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!process.isValidMemoryAddress(virtualAddress, Process::VARIABLE_SIZE_BYTES)) {
-        return MemoryAccessResult::ACCESS_VIOLATION;
-    }
-
-    uint8_t bytes[2] = {static_cast<uint8_t>(value & 0xFF),
-                        static_cast<uint8_t>((value >> 8) & 0xFF)};
-
     MemoryAccessResult overall = MemoryAccessResult::SUCCESS;
-    for (uint32_t i = 0; i < 2; ++i) {
-        size_t physicalIndex = 0;
-        MemoryAccessResult result = translateAddress(process, virtualAddress + i, currentTick, physicalIndex);
-        if (result == MemoryAccessResult::PAGE_FAULT_RESOLVED) {
-            overall = result;
-        } else if (result != MemoryAccessResult::SUCCESS) {
-            return result;
-        }
-        physicalMemory_[physicalIndex] = bytes[i];
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
 
-        // The page now differs from the backing store copy, so we mark it "dirty".
-        size_t pageNumber = (virtualAddress + i) / memPerFrame_;
-        pageTables_.at(process.getPid()).markDirty(pageNumber);
+        if (!process.isValidMemoryAddress(virtualAddress, Process::VARIABLE_SIZE_BYTES)) {
+            return MemoryAccessResult::ACCESS_VIOLATION;
+        }
+
+        uint8_t bytes[2] = {static_cast<uint8_t>(value & 0xFF),
+                            static_cast<uint8_t>((value >> 8) & 0xFF)};
+
+        for (uint64_t i = 0; i < 2; ++i) {
+            size_t physicalIndex = 0;
+            MemoryAccessResult result =
+                translateAddress(process, virtualAddress + i, currentTick, physicalIndex);
+            if (result == MemoryAccessResult::PAGE_FAULT_RESOLVED) {
+                overall = result;
+            } else if (result != MemoryAccessResult::SUCCESS) {
+                overall = result;
+                break;
+            }
+            physicalMemory_[physicalIndex] = bytes[i];
+
+            // The page now differs from the backing store copy, so we mark it "dirty".
+            size_t pageNumber = static_cast<size_t>((virtualAddress + i) / memPerFrame_);
+            pageTables_.at(process.getPid()).markDirty(pageNumber);
+        }
     }
+    backingStore_.flushToDisk();
     return overall;
 }
 
@@ -580,9 +598,8 @@ bool MemoryManager::evictFrame(int frameIndex) {
                 size_t start = static_cast<size_t>(frameIndex) * memPerFrame_;
                 std::vector<uint8_t> pageBytes(physicalMemory_.begin() + start,
                                                physicalMemory_.begin() + start + memPerFrame_);
-                // Even if the file write fails, we still evict; the page is simply lost
-                // from "disk" and will come back zero-filled.
-                backingStore_.writePage(frame.ownerPid, frame.pageNumber, pageBytes);
+                // Update in-memory backing store cache now; disk flush runs after unlocking MemoryManager::mutex_.
+                backingStore_.writePage(frame.ownerPid, frame.pageNumber, pageBytes, false);
             }
 
             // The owner's page table must now say "this page is NOT in RAM".

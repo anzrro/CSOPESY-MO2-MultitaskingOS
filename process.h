@@ -49,6 +49,11 @@ enum class InstructionType {
     WRITE
 };
 
+struct PrintPart {
+    bool isVariable = false;
+    std::string text;
+};
+
 struct Instruction {
     static constexpr size_t MIN_CUSTOM_INSTRUCTIONS = 1;
     static constexpr size_t MAX_CUSTOM_INSTRUCTIONS = 50; // Strictly 1 to 50 inclusive (not 150)
@@ -58,23 +63,25 @@ struct Instruction {
     std::string arg1;
     std::string arg2;
     uint16_t literalValue = 0;
+    uint16_t literalValue2 = 0;
     bool isArg1Literal = false;
     bool isArg2Literal = false;
-    uint32_t memoryAddress = 0;
+    uint64_t memoryAddress = 0;
     std::string message;
+    std::vector<PrintPart> printParts;
     uint32_t repeatCount = 0;
     std::vector<Instruction> nestedInstructions;
     std::string rawText;
 
-    // TODO: Parse semicolon-separated user-defined instructions from "screen -c".
-    // Must enforce strictly 1 to 50 instructions (inclusive); return false with "invalid command" otherwise.
+    // Parse semicolon-separated user-defined instructions from "screen -c".
+    // Enforces strictly 1 to 50 top-level instructions (inclusive); returns false with "invalid command" otherwise.
     static bool parseCustomInstructions(const std::string& rawBlock,
                                         std::vector<Instruction>& outInstructions,
                                         std::string& errorMessage);
 
-    // TODO: Parse a single instruction statement:
+    // Parse a single instruction statement:
     // - PRINT(...)
-    // - DECLARE <var> <uint16>
+    // - DECLARE <var> <int64_clamped_uint16>
     // - ADD <dest> <op1> <op2>
     // - SUBTRACT <dest> <op1> <op2>
     // - SLEEP <ticks>
@@ -85,8 +92,8 @@ struct Instruction {
                                        Instruction& outInstruction,
                                        std::string& errorMessage);
 
-    // TODO: Parse hexadecimal memory address string (e.g. "0x500", "0x1000") into uint32_t.
-    static bool parseHexAddress(const std::string& hexStr, uint32_t& outAddress);
+    // Parse hexadecimal memory address string (e.g. "0x500", "0x100000000") into uint64_t.
+    static bool parseHexAddress(const std::string& hexStr, uint64_t& outAddress);
 
     // TODO: Clamp signed 64-bit arithmetic result into [0, UINT16_MAX].
     static uint16_t clampUint16(int64_t value);
@@ -122,7 +129,7 @@ enum class ProcessState {
 
 struct MemoryViolationInfo {
     bool occurred = false;
-    uint32_t faultingAddress = 0;
+    uint64_t faultingAddress = 0;
     std::string timestamp;
 };
 
@@ -137,7 +144,7 @@ public:
     static constexpr size_t SYMBOL_TABLE_SIZE_BYTES = 64;
     static constexpr size_t MAX_VARIABLES = 32;
     static constexpr size_t VARIABLE_SIZE_BYTES = 2; // uint16_t = 2 bytes
-    static constexpr uint32_t SYMBOL_TABLE_BASE_ADDRESS = 0x0000;
+    static constexpr uint64_t SYMBOL_TABLE_BASE_ADDRESS = 0x0000;
 
     Process(int pid,
             std::string name,
@@ -194,9 +201,8 @@ public:
     size_t getSymbolTableBytesUsed() const;
 
     // Memory bounds & access violation tracking (MO2 screen -r reporting)
-    // TODO: Verify [address, address + accessBytes) lies within [0, memorySizeBytes).
-    bool isValidMemoryAddress(uint32_t address, size_t accessBytes = VARIABLE_SIZE_BYTES) const;
-    void markMemoryViolation(uint32_t faultingAddress, const std::string& timestamp);
+    bool isValidMemoryAddress(uint64_t address, size_t accessBytes = VARIABLE_SIZE_BYTES) const;
+    void markMemoryViolation(uint64_t faultingAddress, const std::string& timestamp);
     MemoryViolationInfo getMemoryViolationInfo() const;
 
     // Execution output logs (for PRINT instructions and process-smi)

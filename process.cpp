@@ -317,12 +317,18 @@ Instruction generate(size_t bytes, unsigned depth) {
         case 4:
             line << "SLEEP " << roll(1, 5);
             break;
-        case 5:
-            line << "READ x 0x" << std::hex << roll(0, bytes - 2);
+        case 5: {
+            const size_t minAddr =
+                (bytes > Process::SYMBOL_TABLE_SIZE_BYTES) ? Process::SYMBOL_TABLE_SIZE_BYTES : 0;
+            line << "READ x 0x" << std::hex << roll(minAddr, bytes - 2);
             break;
-        case 6:
-            line << "WRITE 0x" << std::hex << roll(0, bytes - 2) << " x";
+        }
+        case 6: {
+            const size_t minAddr =
+                (bytes > Process::SYMBOL_TABLE_SIZE_BYTES) ? Process::SYMBOL_TABLE_SIZE_BYTES : 0;
+            line << "WRITE 0x" << std::hex << roll(minAddr, bytes - 2) << " x";
             break;
+        }
         default:
             line << "FOR([" << generate(bytes, depth + 1).rawText << "], " << roll(1, 3) << ')';
     }
@@ -605,64 +611,124 @@ void Process::decrementDelayTick() {
     }
 }
 
-bool Process::declareVariable(const std::string& varName, uint16_t value, uint64_t tick) {
-    // TODO: If varName already exists, update it; otherwise check symbolTable_.size() < MAX_VARIABLES
-    // (64-byte / 32-variable limit) and ignore new declarations if limit is reached.
-    return setVariable(varName, value, tick);
+bool Process::declareVariable(const std::string& varName,
+                              uint16_t value,
+                              uint64_t tick,
+                              MemoryAccessResult* outMemResult) {
+    return setVariable(varName, value, tick, outMemResult);
 }
 
-bool Process::setVariable(const std::string& varName, uint16_t value, uint64_t tick) {
-    // TODO: Update existing variable or declare if within 32-variable limit.
-    std::lock_guard<std::mutex> lock(mutex_);
-    return setVariableLocked(varName, value, tick);
-}
-
-bool Process::setVariableLocked(const std::string& varName, uint16_t value, uint64_t tick) {
-    auto it = symbolTable_.find(varName);
-    bool isNew = it == symbolTable_.end();
-    if (isNew && symbolTable_.size() >= MAX_VARIABLES) {
-        return false;
+bool Process::setVariable(const std::string& varName,
+                          uint16_t value,
+                          uint64_t tick,
+                          MemoryAccessResult* outMemResult) {
+    if (outMemResult) {
+        *outMemResult = MemoryAccessResult::SUCCESS;
     }
-    uint16_t address = isNew ? static_cast<uint16_t>(symbolTable_.size() * VARIABLE_SIZE_BYTES)
-                             : it->second.address;
-    if (memoryManager_) {
-        auto result = memoryManager_->writeUint16(*this, address, value, tick);
-        if (result != MemoryAccessResult::SUCCESS && result != MemoryAccessResult::PAGE_FAULT_RESOLVED) {
+
+    bool isNew = false;
+    uint16_t address = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = symbolTable_.find(varName);
+        isNew = (it == symbolTable_.end());
+        if (isNew && symbolTable_.size() >= MAX_VARIABLES) {
             return false;
         }
+        address = isNew ? static_cast<uint16_t>(symbolTable_.size() * VARIABLE_SIZE_BYTES)
+                        : it->second.address;
+        if (!memoryManager_) {
+            symbolTable_[varName] = {address, value};
+            return true;
+        }
     }
-    symbolTable_[varName] = {address, static_cast<uint16_t>(memoryManager_ ? 0 : value)};
+
+    // Perform paged memory write outside Process::mutex_ so MemoryManager / disk flush never
+    // blocks scheduler queue inspection or CLI threads.
+    const MemoryAccessResult result = memoryManager_->writeUint16(*this, address, value, tick);
+    if (outMemResult) {
+        *outMemResult = result;
+    }
+    if (result != MemoryAccessResult::SUCCESS &&
+        result != MemoryAccessResult::PAGE_FAULT_RESOLVED) {
+        return false;
+    }
+
+    if (isNew) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (symbolTable_.find(varName) == symbolTable_.end()) {
+            symbolTable_[varName] = {address, 0};
+        }
+    }
     return true;
 }
 
-bool Process::readSlot(const VariableSlot& slot, uint16_t& value, uint64_t tick) const {
-    if (!memoryManager_) {
-        value = slot.standaloneValue;
-        return true;
+bool Process::getVariable(const std::string& varName,
+                          uint16_t& outValue,
+                          uint64_t tick,
+                          MemoryAccessResult* outMemResult) const {
+    if (outMemResult) {
+        *outMemResult = MemoryAccessResult::SUCCESS;
     }
-    auto result = memoryManager_->readUint16(*this, slot.address, value, tick);
-    return result == MemoryAccessResult::SUCCESS || result == MemoryAccessResult::PAGE_FAULT_RESOLVED;
+
+    VariableSlot slot{0, 0};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = symbolTable_.find(varName);
+        if (it == symbolTable_.end()) {
+            outValue = 0;
+            return false;
+        }
+        slot = it->second;
+        if (!memoryManager_) {
+            outValue = slot.standaloneValue;
+            return true;
+        }
+    }
+
+    const MemoryAccessResult result = memoryManager_->readUint16(*this, slot.address, outValue, tick);
+    if (outMemResult) {
+        *outMemResult = result;
+    }
+    return result == MemoryAccessResult::SUCCESS ||
+           result == MemoryAccessResult::PAGE_FAULT_RESOLVED;
 }
 
-bool Process::getVariable(const std::string& varName, uint16_t& outValue, uint64_t tick) const {
-    // TODO: Look up variable in symbolTable_; return 0 or false if undeclared per spec.
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = symbolTable_.find(varName);
-    if (it == symbolTable_.end()) {
-        outValue = 0;
-        return false;
+bool Process::getOrDeclareVariable(const std::string& varName,
+                                   uint16_t& outValue,
+                                   uint64_t tick,
+                                   MemoryAccessResult* outMemResult) {
+    if (outMemResult) {
+        *outMemResult = MemoryAccessResult::SUCCESS;
     }
-    return readSlot(it->second, outValue, tick);
-}
 
-bool Process::getOrDeclareVariable(const std::string& varName, uint16_t& outValue, uint64_t tick) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = symbolTable_.find(varName);
-    if (it != symbolTable_.end()) {
-        return readSlot(it->second, outValue, tick);
+    bool exists = false;
+    VariableSlot slot{0, 0};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = symbolTable_.find(varName);
+        if (it != symbolTable_.end()) {
+            exists = true;
+            slot = it->second;
+            if (!memoryManager_) {
+                outValue = slot.standaloneValue;
+                return true;
+            }
+        }
     }
+
+    if (exists) {
+        const MemoryAccessResult result =
+            memoryManager_->readUint16(*this, slot.address, outValue, tick);
+        if (outMemResult) {
+            *outMemResult = result;
+        }
+        return result == MemoryAccessResult::SUCCESS ||
+               result == MemoryAccessResult::PAGE_FAULT_RESOLVED;
+    }
+
     outValue = 0;
-    return setVariableLocked(varName, 0, tick);
+    return setVariable(varName, 0, tick, outMemResult);
 }
 
 bool Process::canDeclareVariables(const Instruction& instruction) const {

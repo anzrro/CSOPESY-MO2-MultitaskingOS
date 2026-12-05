@@ -140,6 +140,7 @@ struct ProcessLogEntry {
 };
 
 class MemoryManager;
+enum class MemoryAccessResult;
 
 class Process {
 public:
@@ -193,12 +194,23 @@ public:
     void decrementDelayTick();
 
     // Symbol table (64-byte segment, max 32 uint16_t variables)
-    // TODO: Ignore new variable declarations once MAX_VARIABLES (32) is reached.
-    bool declareVariable(const std::string& varName, uint16_t value, uint64_t tick = 0);
-    bool setVariable(const std::string& varName, uint16_t value, uint64_t tick = 0);
-    bool getVariable(const std::string& varName, uint16_t& outValue, uint64_t tick = 0) const;
+    bool declareVariable(const std::string& varName,
+                         uint16_t value,
+                         uint64_t tick = 0,
+                         MemoryAccessResult* outMemResult = nullptr);
+    bool setVariable(const std::string& varName,
+                     uint16_t value,
+                     uint64_t tick = 0,
+                     MemoryAccessResult* outMemResult = nullptr);
+    bool getVariable(const std::string& varName,
+                     uint16_t& outValue,
+                     uint64_t tick = 0,
+                     MemoryAccessResult* outMemResult = nullptr) const;
     // create an arithmetic operand with value 0 on first use
-    bool getOrDeclareVariable(const std::string& varName, uint16_t& outValue, uint64_t tick = 0);
+    bool getOrDeclareVariable(const std::string& varName,
+                              uint16_t& outValue,
+                              uint64_t tick = 0,
+                              MemoryAccessResult* outMemResult = nullptr);
     bool canDeclareVariables(const Instruction& instruction) const;
     bool hasVariable(const std::string& varName) const;
     size_t getVariableCount() const;
@@ -246,8 +258,6 @@ private:
     };
     std::unordered_map<std::string, VariableSlot> symbolTable_;
     MemoryManager* memoryManager_;
-    bool setVariableLocked(const std::string& varName, uint16_t value, uint64_t tick);
-    bool readSlot(const VariableSlot& slot, uint16_t& value, uint64_t tick = 0) const;
     MemoryViolationInfo violationInfo_;
     std::vector<ProcessLogEntry> logs_;
 

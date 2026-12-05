@@ -274,7 +274,9 @@ CPUWorker::ExecutionOutcome CPUWorker::executeOneCycle(const std::shared_ptr<Pro
     process->advanceInstruction();
     process->incrementQuantumTicksUsed();
 
-    if (process->hasNextInstruction() && config_.delaysPerExec > 0) {
+    if (process->getState() != ProcessState::SLEEPING &&
+        process->hasNextInstruction() &&
+        config_.delaysPerExec > 0) {
         process->setDelayTicksRemaining(config_.delaysPerExec);
     }
 
@@ -284,53 +286,80 @@ CPUWorker::ExecutionOutcome CPUWorker::executeOneCycle(const std::shared_ptr<Pro
 CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
                                                           const Instruction& instruction,
                                                           uint64_t currentTick) {
-    if ((instruction.type == InstructionType::DECLARE || instruction.type == InstructionType::READ ||
-         instruction.type == InstructionType::ADD || instruction.type == InstructionType::SUBTRACT) &&
+    auto checkMemResult = [](MemoryAccessResult res, ExecutionOutcome& outFailure) -> bool {
+        if (res == MemoryAccessResult::ACCESS_VIOLATION) {
+            outFailure = ExecutionOutcome::MEMORY_VIOLATION;
+            return false;
+        }
+        if (res == MemoryAccessResult::OUT_OF_MEMORY) {
+            outFailure = ExecutionOutcome::RETRY_MEMORY;
+            return false;
+        }
+        return true;
+    };
+
+    // Keep atomic variable-capacity guard for DECLARE/ADD/SUBTRACT only.
+    // READ must always bounds-check and read memory first so out-of-bounds reads still fault.
+    if ((instruction.type == InstructionType::DECLARE ||
+         instruction.type == InstructionType::ADD ||
+         instruction.type == InstructionType::SUBTRACT) &&
         !process.canDeclareVariables(instruction)) {
         return ExecutionOutcome::COMPLETED;
     }
+
+    ExecutionOutcome failure = ExecutionOutcome::COMPLETED;
     switch (instruction.type) {
     case InstructionType::DECLARE: {
         MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
-        if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-            return ExecutionOutcome::MEMORY_VIOLATION;
+        if (!checkMemResult(symRes, failure)) {
+            return failure;
         }
-        if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
-            return ExecutionOutcome::RETRY_MEMORY;
+        MemoryAccessResult varRes = MemoryAccessResult::SUCCESS;
+        process.declareVariable(instruction.varName, instruction.literalValue, currentTick, &varRes);
+        if (!checkMemResult(varRes, failure)) {
+            return failure;
         }
-        process.declareVariable(instruction.varName, instruction.literalValue, currentTick);
         return ExecutionOutcome::COMPLETED;
     }
 
     case InstructionType::ADD:
     case InstructionType::SUBTRACT: {
         MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
-        if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-            return ExecutionOutcome::MEMORY_VIOLATION;
-        }
-        if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
-            return ExecutionOutcome::RETRY_MEMORY;
+        if (!checkMemResult(symRes, failure)) {
+            return failure;
         }
 
         uint16_t lhs = 0;
         if (instruction.isArg1Literal) {
             lhs = instruction.literalValue;
         } else {
-            process.getOrDeclareVariable(instruction.arg1, lhs, currentTick);
+            MemoryAccessResult lhsRes = MemoryAccessResult::SUCCESS;
+            process.getOrDeclareVariable(instruction.arg1, lhs, currentTick, &lhsRes);
+            if (!checkMemResult(lhsRes, failure)) {
+                return failure;
+            }
         }
 
         uint16_t rhs = 0;
         if (instruction.isArg2Literal) {
             rhs = instruction.literalValue2;
         } else {
-            process.getOrDeclareVariable(instruction.arg2, rhs, currentTick);
+            MemoryAccessResult rhsRes = MemoryAccessResult::SUCCESS;
+            process.getOrDeclareVariable(instruction.arg2, rhs, currentTick, &rhsRes);
+            if (!checkMemResult(rhsRes, failure)) {
+                return failure;
+            }
         }
 
         const int64_t raw = (instruction.type == InstructionType::ADD)
             ? (static_cast<int64_t>(lhs) + static_cast<int64_t>(rhs))
             : (static_cast<int64_t>(lhs) - static_cast<int64_t>(rhs));
 
-        process.setVariable(instruction.varName, Instruction::clampUint16(raw), currentTick);
+        MemoryAccessResult storeRes = MemoryAccessResult::SUCCESS;
+        process.setVariable(instruction.varName, Instruction::clampUint16(raw), currentTick, &storeRes);
+        if (!checkMemResult(storeRes, failure)) {
+            return failure;
+        }
         return ExecutionOutcome::COMPLETED;
     }
 
@@ -338,22 +367,24 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
         uint16_t value = 0;
         MemoryAccessResult res = memoryManager_.readUint16(
             process, instruction.memoryAddress, value, currentTick);
-        if (res == MemoryAccessResult::ACCESS_VIOLATION) {
-            return ExecutionOutcome::MEMORY_VIOLATION;
+        if (!checkMemResult(res, failure)) {
+            return failure;
         }
-        if (res == MemoryAccessResult::OUT_OF_MEMORY) {
-            return ExecutionOutcome::RETRY_MEMORY;
+
+        if (!process.canDeclareVariables(instruction)) {
+            return ExecutionOutcome::COMPLETED;
         }
 
         MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
-        if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-            return ExecutionOutcome::MEMORY_VIOLATION;
-        }
-        if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
-            return ExecutionOutcome::RETRY_MEMORY;
+        if (!checkMemResult(symRes, failure)) {
+            return failure;
         }
 
-        process.setVariable(instruction.varName, value, currentTick);
+        MemoryAccessResult storeRes = MemoryAccessResult::SUCCESS;
+        process.setVariable(instruction.varName, value, currentTick, &storeRes);
+        if (!checkMemResult(storeRes, failure)) {
+            return failure;
+        }
         return ExecutionOutcome::COMPLETED;
     }
 
@@ -367,23 +398,21 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
             value = instruction.literalValue;
         } else {
             MemoryAccessResult symRes = memoryManager_.ensureSymbolTableLoaded(process, currentTick);
-            if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-                return ExecutionOutcome::MEMORY_VIOLATION;
-            }
-            if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
-                return ExecutionOutcome::RETRY_MEMORY;
+            if (!checkMemResult(symRes, failure)) {
+                return failure;
             }
             // Read undeclared variables as 0 without consuming a symbol table slot.
-            process.getVariable(instruction.arg1, value, currentTick);
+            MemoryAccessResult varRes = MemoryAccessResult::SUCCESS;
+            process.getVariable(instruction.arg1, value, currentTick, &varRes);
+            if (!checkMemResult(varRes, failure)) {
+                return failure;
+            }
         }
 
         MemoryAccessResult res = memoryManager_.writeUint16(
             process, instruction.memoryAddress, value, currentTick);
-        if (res == MemoryAccessResult::ACCESS_VIOLATION) {
-            return ExecutionOutcome::MEMORY_VIOLATION;
-        }
-        if (res == MemoryAccessResult::OUT_OF_MEMORY) {
-            return ExecutionOutcome::RETRY_MEMORY;
+        if (!checkMemResult(res, failure)) {
+            return failure;
         }
         return ExecutionOutcome::COMPLETED;
     }
@@ -399,14 +428,15 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
                     } else {
                         MemoryAccessResult symRes =
                             memoryManager_.ensureSymbolTableLoaded(process, currentTick);
-                        if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-                            return ExecutionOutcome::MEMORY_VIOLATION;
-                        }
-                        if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
-                            return ExecutionOutcome::RETRY_MEMORY;
+                        if (!checkMemResult(symRes, failure)) {
+                            return failure;
                         }
                         uint16_t value = 0;
-                        process.getVariable(instruction.arg1, value, currentTick);
+                        MemoryAccessResult varRes = MemoryAccessResult::SUCCESS;
+                        process.getVariable(instruction.arg1, value, currentTick, &varRes);
+                        if (!checkMemResult(varRes, failure)) {
+                            return failure;
+                        }
                         output += std::to_string(value);
                     }
                 }
@@ -424,17 +454,18 @@ CPUWorker::ExecutionOutcome CPUWorker::executeInstruction(Process& process,
             if (needsSymbolTable) {
                 MemoryAccessResult symRes =
                     memoryManager_.ensureSymbolTableLoaded(process, currentTick);
-                if (symRes == MemoryAccessResult::ACCESS_VIOLATION) {
-                    return ExecutionOutcome::MEMORY_VIOLATION;
-                }
-                if (symRes == MemoryAccessResult::OUT_OF_MEMORY) {
-                    return ExecutionOutcome::RETRY_MEMORY;
+                if (!checkMemResult(symRes, failure)) {
+                    return failure;
                 }
             }
             for (const auto& part : instruction.printParts) {
                 if (part.isVariable) {
                     uint16_t value = 0;
-                    process.getVariable(part.text, value, currentTick);
+                    MemoryAccessResult varRes = MemoryAccessResult::SUCCESS;
+                    process.getVariable(part.text, value, currentTick, &varRes);
+                    if (!checkMemResult(varRes, failure)) {
+                        return failure;
+                    }
                     output += std::to_string(value);
                 } else {
                     output += part.text;
@@ -846,11 +877,15 @@ std::string Scheduler::formatProcessSmi() const {
         << "Running processes and memory usage:\n"
         << "--------------------------------------------\n";
 
+    bool printedAny = false;
     for (const auto& proc : running) {
         const size_t residentBytes = memoryManager_.getProcessResidentMemoryBytes(proc->getPid());
-        oss << proc->getName() << " " << residentBytes << "B\n";
+        if (residentBytes > 0) {
+            oss << proc->getName() << " " << residentBytes << "B\n";
+            printedAny = true;
+        }
     }
-    if (running.empty()) {
+    if (!printedAny) {
         oss << "No running processes.\n";
     }
 

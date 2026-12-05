@@ -1,26 +1,16 @@
 # CSOPESY MO2: Multitasking OS Emulator
 
-## Task Delegation
+## Group 8
 
-### Track 1: CLI, Command Parsing & Config
+### Members:
 
-**Assignee:** [anzrro]  
-**Files:** `main.cpp`, `config.txt`
+**Rance Laus**
 
-### Track 2: Process Representation, Symbol Table & Instructions
+**Aaron Romero**
 
-**Assignee:** [siul6]  
-**Files:** `process.h`, `process.cpp`
+**Ezekiel Tiangson**
 
-### Track 3: Demand Paging Memory Manager & Backing Store
-
-**Assignee:** [rancelaus]  
-**Files:** `memory.h`, `memory.cpp`
-
-### Track 4: Scheduler, CPU Workers & System Monitors
-
-**Assignee:** [ezppectre]  
-**Files:** `scheduler.h`, `scheduler.cpp`
+**Luis Vito**
 
 ## How to Run
 
